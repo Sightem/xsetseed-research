@@ -130,35 +130,37 @@ where $x_0$ has its top 12 bits equal to $0$ (so each 64-bit $x$ appears in **ex
 
 Now watch what happens as $j$ runs across all 4,096 seeds in a single block on the **Left branch**:
 
-1. **$a(j) = a_0 \oplus (j \ll 52)$**: Only the top 12 bits of $a$ change! The bottom 52 bits are frozen.
-2. **$b(j) = a(j) \cdot M_1 \pmod{2^{64}}$**: Multiplying by $M_1$ can only carry *upward*. Since bits `0..51` of $a(j)$ never change, **all 52 bottom bits of $b(j)$ are 100% constant across all 4,096 seeds!** Only the top 12 bits change:
+**1. $a(j) = a_0 \oplus (j \ll 52)$:** Only the top 12 bits of $a$ change! The bottom 52 bits are frozen.
 
-   ```math
-   h(j) = (\text{high} + j \cdot M_1) \bmod 4096,
-   ```
+**2. $b(j) = a(j) \cdot M_1 \pmod{2^{64}}$:** Multiplying by $M_1$ can only carry *upward*. Since bits `0..51` of $a(j)$ never change, **all 52 bottom bits of $b(j)$ are 100% constant across all 4,096 seeds!** Only the top 12 bits change:
 
-   where $\text{high} = b_0 \gg 52$. Since $M_1$ is odd, as $j$ sweeps `0..4095`, $h(j)$ visits every 12-bit value **once**.
-3. **$c(j) = b(j) \oplus (b(j) \gg 27)$**: Shifting $b$ right by 27 drops the moving top 12 bits (`52..63`) onto bits `25..36`:
-   - Bits `0..24` (25 bits): **100% constant!**
-   - Bits `25..36` (12 bits): $l(j) = \text{mid} \oplus h(j)$, where $\text{mid} = (b_0 \gg 25) \bmod 4096$. (Also visits every 12-bit value **once**!)
-   - Bits `37..51` (15 bits): **100% constant!**
-   - Bits `52..63` (12 bits): $h(j)$.
+```math
+h(j) = (\text{high} + j \cdot M_1) \bmod 4096,
+```
 
-   Notice how easy it is to recover $j$ back from $l$:
+where $\text{high} = b_0 \gg 52$. Since $M_1$ is odd, as $j$ sweeps `0..4095`, $h(j)$ visits every 12-bit value **once**.
 
-   ```math
-   j = \bigl((\text{mid} \oplus l) - \text{high}\bigr) \cdot M_1^{-1} \bmod 4096.
-   ```
+**3. $c(j) = b(j) \oplus (b(j) \gg 27)$:** Shifting $b$ right by 27 drops the moving top 12 bits (`52..63`) onto bits `25..36`:
+- Bits `0..24` (25 bits): **100% constant!**
+- Bits `25..36` (12 bits): $l(j) = \text{mid} \oplus h(j)$, where $\text{mid} = (b_0 \gg 25) \bmod 4096$. (Also visits every 12-bit value **once**!)
+- Bits `37..51` (15 bits): **100% constant!**
+- Bits `52..63` (12 bits): $h(j)$.
 
-4. **$d(j) = c(j) \cdot M_2 \pmod{2^{64}}$**: Write $c(j) = c_{\text{const}} + (l \ll 25) + (h \ll 52)$ (an exact sum because those bit slices don't overlap) and multiply by $M_2$:
-   - **Bits `0..24` of $d(j)$**: **100% constant** across all 4,096 seeds!
-   - **Bits `25..55` of $d(j)$ (31 bits!)**: Since $h \ll 52$ enters at bit $52 = 25 + 27$, only the bottom 4 bits $h \bmod 16$ affect bits `25..55` of $d(j)$. Factoring out the odd constant $M_2$:
+Notice how easy it is to recover $j$ back from $l$:
 
-     ```math
-     d_{[25..55]}(j) = \Bigl(\bigl(u_0 + l + ((h \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31},
-     ```
+```math
+j = \bigl((\text{mid} \oplus l) - \text{high}\bigr) \cdot M_1^{-1} \bmod 4096.
+```
 
-     where $u_0 \in [0, 2^{31})$ is a single 31-bit number depending only on the block $x_0$!
+**4. $d(j) = c(j) \cdot M_2 \pmod{2^{64}}$:** Write $c(j) = c_{\text{const}} + (l \ll 25) + (h \ll 52)$ (an exact sum because those bit slices don't overlap) and multiply by $M_2$:
+- **Bits `0..24` of $d(j)$**: **100% constant** across all 4,096 seeds!
+- **Bits `25..55` of $d(j)$ (31 bits!)**: Since $h \ll 52$ enters at bit $52 = 25 + 27$, only the bottom 4 bits $h \bmod 16$ affect bits `25..55` of $d(j)$. Factoring out the odd constant $M_2$:
+
+```math
+d_{[25..55]}(j) = \Bigl(\bigl(u_0 + l + ((h \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31},
+```
+
+where $u_0 \in [0, 2^{31})$ is a single 31-bit number depending only on the block $x_0$!
 
 **Takeaway from Step 2:** Across all 4,096 seeds in a block, the Left branch controls **56 exact bits** ($d_{[0..55]}$) using one simple 31-bit recurrence driven by $l \in [0, 4095]$.
 
@@ -182,41 +184,41 @@ $\Delta(j)$ only touches three small islands: `a_fix` (4 bits), `b_fix` (12 bits
 
 Now trace what happens when we add $\beta = \texttt{kGolden}$ to compute the Right branch input $X(j) = x(j) + \beta$:
 
-1. **The two 18-bit firewalls trap carries.**
-   Let $G_s = (\beta \gg 4) \bmod 2^{18} = 42{,}945$ and $G_t = (\beta \gg 34) \bmod 2^{18} = 122{,}478$, with split points $s_{\text{split}} = (2^{18} - 1) - G_s = 219{,}198$ and $t_{\text{split}} = (2^{18} - 1) - G_t = 139{,}665$.
-   - If $s < s_{\text{split}}$, then $s + G_s + c_4 < 2^{18}$ **no matter whether $c_4$ is 0 or 1** — the carry *out* of bit 21 into bit 22 is **always 0**!
-   - If $s > s_{\text{split}}$, the carry out of bit 21 is **always 1**!
-   - Only at the single boundary value $s = s_{\text{split}}$ does $c_4$ pass straight through.
-   
-   The exact same rule holds for $t$ vs $t_{\text{split}}$. Splitting $s \in \{<, =, >\} s_{\text{split}}$ and $t \in \{<, =, >\} t_{\text{split}}$ partitions all $2^{36}$ $(s, t)$ pairs into **9 exact carry-map rectangles**:
-   - **4 large interiors** covering 99.999% of all seeds: `Rect 0` (`30.61B` blocks, `44.55%`), `Rect 2` (`26.85B`, `39.07%`), `Rect 6` (`6.00B`, `8.73%`), `Rect 8` (`5.26B`, `7.65%`).
-   - **5 thin boundary strips** (`Rect 1, 3, 4, 5, 7`) covering the remaining `0.0008%` for 100% completeness.
+**1. The two 18-bit firewalls trap carries.**
+Let $G_s = (\beta \gg 4) \bmod 2^{18} = 42{,}945$ and $G_t = (\beta \gg 34) \bmod 2^{18} = 122{,}478$, with split points $s_{\text{split}} = (2^{18} - 1) - G_s = 219{,}198$ and $t_{\text{split}} = (2^{18} - 1) - G_t = 139{,}665$.
+- If $s < s_{\text{split}}$, then $s + G_s + c_4 < 2^{18}$ **no matter whether $c_4$ is 0 or 1** — the carry *out* of bit 21 into bit 22 is **always 0**!
+- If $s > s_{\text{split}}$, the carry out of bit 21 is **always 1**!
+- Only at the single boundary value $s = s_{\text{split}}$ does $c_4$ pass straight through.
 
-2. **Inside any `(a_fix, b_fix, rectangle)`, `j` mostly cancels itself out in $A = X \oplus (X \gg 30)$!**
-   Because carries across $s$ and $t$ are fixed inside a rectangle, the 16 island bits of $A(j)$ (bits `0..3` and `22..33`) and the 2-bit incoming carry $(c_4, c_{34})$ into the firewalls depend **ONLY on $(a_{\text{fix}}, b_{\text{fix}}, \text{rect}, j)$ — NOT on $s$ or $t$ at all!**
+The exact same rule holds for $t$ vs $t_{\text{split}}$. Splitting $s \in \{<, =, >\} s_{\text{split}}$ and $t \in \{<, =, >\} t_{\text{split}}$ partitions all $2^{36}$ $(s, t)$ pairs into **9 exact carry-map rectangles**:
+- **4 large interiors** covering 99.999% of all seeds: `Rect 0` (`30.61B` blocks, `44.55%`), `Rect 2` (`26.85B`, `39.07%`), `Rect 6` (`6.00B`, `8.73%`), `Rect 8` (`5.26B`, `7.65%`).
+- **5 thin boundary strips** (`Rect 1, 3, 4, 5, 7`) covering the remaining `0.0008%` for 100% completeness.
 
-   Even better: look at bits `22..33` of $A(j) = X(j) \oplus (X(j) \gg 30)$. They XOR bits `22..33` of $X(j)$ against bits `52..63` of $X(j)$. **Both positions were XORed with the exact same 12-bit $j$!** Whenever the additions by $\beta$ at bit 22 and bit 52 don't produce differing carries, **$j \oplus j = 0$ cancels out completely!**
+**2. Inside any `(a_fix, b_fix, rectangle)`, `j` mostly cancels itself out in $A = X \oplus (X \gg 30)$!**
+Because carries across $s$ and $t$ are fixed inside a rectangle, the 16 island bits of $A(j)$ (bits `0..3` and `22..33`) and the 2-bit incoming carry $(c_4, c_{34})$ into the firewalls depend **ONLY on $(a_{\text{fix}}, b_{\text{fix}}, \text{rect}, j)$ — NOT on $s$ or $t$ at all!**
 
-   As a result, across all 4,096 values of $j$, the Right-branch tuple $(\text{carry} \in \{0..3\},\; c_{52} \in \{0,1\},\; A_{\text{islands}})$ doesn't take 4,096 distinct values — it collapses to an exact global average of **only `381.22` distinct classes**!
+Even better: look at bits `22..33` of $A(j) = X(j) \oplus (X(j) \gg 30)$. They XOR bits `22..33` of $X(j)$ against bits `52..63` of $X(j)$. **Both positions were XORed with the exact same 12-bit $j$!** Whenever the additions by $\beta$ at bit 22 and bit 52 don't produce differing carries, **$j \oplus j = 0$ cancels out completely!**
 
-   ```math
-   \frac{4096}{381.22} = \mathbf{10.744\times}\text{ fewer Right-branch evaluations!}
-   ```
+As a result, across all 4,096 values of $j$, the Right-branch tuple $(\text{carry} \in \{0..3\},\; c_{52} \in \{0,1\},\; A_{\text{islands}})$ doesn't take 4,096 distinct values — it collapses to an exact global average of **only `381.22` distinct classes**!
 
-3. **Each Right class evaluates `B = A * M1` with one single 64-bit add!**
-   Since the firewall bits `4..21` and `34..51` of $A(j)$ don't overlap the 16 island bits:
+```math
+\frac{4096}{381.22} = \mathbf{10.744\times}\text{ fewer Right-branch evaluations!}
+```
 
-   ```math
-   A(j) = \text{gap}(s, t, \text{carry}) + z(\text{class}) + (\text{unknown top 12 bits} \ll 52),
-   ```
+**3. Each Right class evaluates `B = A * M1` with one single 64-bit add!**
+Since the firewall bits `4..21` and `34..51` of $A(j)$ don't overlap the 16 island bits:
 
-   so multiplying by $M_1$:
+```math
+A(j) = \text{gap}(s, t, \text{carry}) + z(\text{class}) + (\text{unknown top 12 bits} \ll 52),
+```
 
-   ```math
-   B(j) = \underbrace{\text{gap}(s, t, \text{carry}) \cdot M_1}_{\text{computed once per carry }(\le 4)} + \underbrace{z(\text{class}) \cdot M_1}_{\text{precomputed in GPU constant memory!}} + (\text{unknown} \ll 52).
-   ```
+so multiplying by $M_1$:
 
-   Then $C = B \oplus (B \gg 27)$ and $D = C \cdot M_2$ give us **25 exact bottom bits** $D_{[0..24]}$ for each class — plus **1 bonus linear bit $D_{25}$**! Why? Because bit 52 of $B$ (the only top bit shifted down to bit 25 of $C$) is just a constant plus $c_{52} \oplus (\text{LSB of } j)$, and the LSB of $j$ is linear in the Left variable $v$ (`(u0 ^ mid ^ high ^ v) & 1`). Moving that 1-bit parity term cleanly onto the Left/Right tags gives us **26 known bits on the Right ($D_{[0..25]}$)**!
+```math
+B(j) = \underbrace{\text{gap}(s, t, \text{carry}) \cdot M_1}_{\text{once per carry }(\le 4)} + \underbrace{z(\text{class}) \cdot M_1}_{\text{GPU constant memory}} + (\text{unknown} \ll 52).
+```
+
+Then $C = B \oplus (B \gg 27)$ and $D = C \cdot M_2$ give us **25 exact bottom bits** $D_{[0..24]}$ for each class — plus **1 bonus linear bit $D_{25}$**! Why? Because bit 52 of $B$ (the only top bit shifted down to bit 25 of $C$) is just a constant plus $c_{52} \oplus (\text{LSB of } j)$, and the LSB of $j$ is linear in the Left variable $v$ (`(u0 ^ mid ^ high ^ v) & 1`). Moving that 1-bit parity term cleanly onto the Left/Right tags gives us **26 known bits on the Right ($D_{[0..25]}$)**!
 
 ---
 
@@ -260,32 +262,34 @@ Look again at the Left formula from Step 2:
 d_{[25..55]}(l) = \Bigl(\bigl(u_0 + l + ((h(l) \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31}, \qquad h(l) = \text{mid} \oplus l.
 ```
 
-1. **Band sharing ($S_{\text{lo}}$)**: If ~900 blocks all have $u_0$ falling in the same narrow band $[v_{\text{base}},\, v_{\text{base}} + 511]$, then all of their windows $[u_0,\, u_0 + 4095]$ fit inside ONE shared table of length $4096 + 512 = 4608$ entries ($v = v_{\text{base}} + i$).
-2. **The catch**: Even inside the same $v$-band, $h(l) \bmod 16 = ((v - u_0) \oplus \text{mid}) \bmod 16$ depends on $(u_0 \bmod 16,\, \text{mid} \bmod 16)$ — naively **256** (or 64) incompatible patterns! Splitting 900 blocks 64 ways would leave only ~14 blocks per table.
-3. **The Left-Phase Collapse Theorem (`256 -> 22` exact phases!)**:
-   Define the block constants:
+**1. Band sharing ($S_{\text{lo}}$):** If ~900 blocks all have $u_0$ falling in the same narrow band $[v_{\text{base}},\, v_{\text{base}} + 511]$, then all of their windows $[u_0,\, u_0 + 4095]$ fit inside ONE shared table of length $4096 + 512 = 4608$ entries ($v = v_{\text{base}} + i$).
 
-   ```math
-   \text{base}_h = \bigl((-u_0) \oplus \text{mid}\bigr) \bmod 16, \qquad u_{\text{adj}} = \bigl(u_0 + (\text{base}_h \ll 27)\bigr) \bmod 2^{31}.
-   ```
+**2. The catch:** Even inside the same $v$-band, $h(l) \bmod 16 = ((v - u_0) \oplus \text{mid}) \bmod 16$ depends on $(u_0 \bmod 16,\, \text{mid} \bmod 16)$ — naively **256** (or 64) incompatible patterns! Splitting 900 blocks 64 ways would leave only ~14 blocks per table.
 
-   Now add and subtract $`\text{base}_h \ll 27`$ inside $`d_{[25..55]}`$:
+**3. The Left-Phase Collapse Theorem (`256 -> 22` exact phases!):**
+Define the block constants:
 
-   ```math
-   u_0 + l + \bigl((h \bmod 16) \ll 27\bigr) \;\equiv\; \underbrace{\bigl(u_0 + (\text{base}_h \ll 27)\bigr)}_{u_{\text{adj}}} + l + \Bigl(\underbrace{\bigl((h - \text{base}_h) \bmod 16\bigr)}_{h_{\text{lo}}(v)} \ll 27\Bigr) \pmod{2^{31}}.
-   ```
+```math
+\text{base}_h = \bigl((-u_0) \oplus \text{mid}\bigr) \bmod 16, \qquad u_{\text{adj}} = \bigl(u_0 + (\text{base}_h \ll 27)\bigr) \bmod 2^{31}.
+```
 
-   Because shifting left by 27 modulo $2^{31}$ keeps only the bottom 4 bits, wrapping $`(h - \text{base}_h) \bmod 16`$ is **100% exact modulo $2^{31}$**! And because $`\text{base}_h \ll 27 \equiv 0 \pmod{16}`$, setting $`v = u_{\text{adj}} + l`$ leaves $`v \bmod 16 \equiv u_0 + l \pmod{16}`$ completely untouched.
+Now add and subtract $`\text{base}_h \ll 27`$ inside $`d_{[25..55]}`$:
 
-   Now check how many distinct sequences $`v \mapsto h_{\text{lo}}(v) = ((((v - u_0) \bmod 16) \oplus (\text{mid} \bmod 16)) - \text{base}_h) \bmod 16`$ exist across all $256$ pairs $`(u_0 \bmod 16,\, \text{mid} \bmod 16)`$:
-   - Flipping bit 3 of $\text{mid}$ adds/subtracts $8 \pmod{16}$ uniformly, which $`\text{base}_h`$ cancels completely (cuts $16 \to 8$ values of $\text{mid}$).
-   - When $\text{mid} \bmod 8 \in \{0, 7\}$, $u_0$ cancels completely too — **all 32 pairs collapse into just 2 heavy phases** carrying **25% of all blocks!**
-   - When $\text{mid} \bmod 8 \in \{1, 6\}$, only the parity $u_0 \bmod 2$ matters — **4 medium phases** carrying **25% of all blocks!**
-   - When $\text{mid} \bmod 8 \in \{2, 3, 4, 5\}$, only $u_0 \bmod 4$ matters — **16 light phases** carrying **50% of all blocks!**
+```math
+u_0 + l + \bigl((h \bmod 16) \ll 27\bigr) \;\equiv\; \underbrace{\bigl(u_0 + (\text{base}_h \ll 27)\bigr)}_{u_{\text{adj}}} + l + \Bigl(\underbrace{(h - \text{base}_h) \bmod 16}_{h_{\text{lo}}(v)} \ll 27\Bigr) \pmod{2^{31}}.
+```
 
-   **Total: $2 + 4 + 16 = \mathbf{22}$ canonical phases** (stored in the 98-byte `K4_PID / K4_U_REP / K4_M_REP / K4_B_REP` tables in `xsetseed_kernel.cu`). Every block is bucketed by its linear key `lin = (pid << phase_shift) | (u_adj >> v_hi_shift)`, placing **700–912 blocks into every single shared Left table**!
+Because shifting left by 27 modulo $2^{31}$ keeps only the bottom 4 bits, wrapping $`(h - \text{base}_h) \bmod 16`$ is **100% exact modulo $2^{31}$**! And because $`\text{base}_h \ll 27 \equiv 0 \pmod{16}`$, setting $`v = u_{\text{adj}} + l`$ leaves $`v \bmod 16 \equiv u_0 + l \pmod{16}`$ completely untouched.
 
-   And because a Left table depends **only** on `(pid, v_base)` and **NOT** on `(a_fix, b_fix)`, on the two smaller interior rectangles (`Rect 6` at `6.00B` blocks and `Rect 8` at `5.26B` blocks), we **pool 4 `ab` work units together** into the same Left build so they stay right in the ~700–900 blocks/table sweet spot too!
+Now check how many distinct sequences $`v \mapsto h_{\text{lo}}(v) = ((((v - u_0) \bmod 16) \oplus (\text{mid} \bmod 16)) - \text{base}_h) \bmod 16`$ exist across all $256$ pairs $`(u_0 \bmod 16,\, \text{mid} \bmod 16)`$:
+- Flipping bit 3 of $\text{mid}$ adds/subtracts $8 \pmod{16}$ uniformly, which $`\text{base}_h`$ cancels completely (cuts $16 \to 8$ values of $\text{mid}$).
+- When $\text{mid} \bmod 8 \in \{0, 7\}$, $u_0$ cancels completely too — **all 32 pairs collapse into just 2 heavy phases** carrying **25% of all blocks!**
+- When $\text{mid} \bmod 8 \in \{1, 6\}$, only the parity $u_0 \bmod 2$ matters — **4 medium phases** carrying **25% of all blocks!**
+- When $\text{mid} \bmod 8 \in \{2, 3, 4, 5\}$, only $u_0 \bmod 4$ matters — **16 light phases** carrying **50% of all blocks!**
+
+**Total: $2 + 4 + 16 = \mathbf{22}$ canonical phases** (stored in the 98-byte `K4_PID / K4_U_REP / K4_M_REP / K4_B_REP` tables in `xsetseed_kernel.cu`). Every block is bucketed by its linear key `lin = (pid << phase_shift) | (u_adj >> v_hi_shift)`, placing **700–912 blocks into every single shared Left table**!
+
+And because a Left table depends **only** on `(pid, v_base)` and **NOT** on `(a_fix, b_fix)`, on the two smaller interior rectangles (`Rect 6` at `6.00B` blocks and `Rect 8` at `5.26B` blocks), we **pool 4 `ab` work units together** into the same Left build so they stay right in the ~700–900 blocks/table sweet spot too!
 
 > **Note:** We also exhaustively scanned all nearby $(P, N)$ subspaces of this `L30`-carry-collapse family — including $P \in [49..53]$, $N \in [7..13]$, and zero-wrap-around subspaces — and proved $(P = 52, N = 12)$ with $10.744\times$ collapse and 22 phases is the unique global optimum.
 
