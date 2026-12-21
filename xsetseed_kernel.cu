@@ -1,801 +1,604 @@
-// World-Record xSetSeed Reversal GPU Kernel (V24: Warp-Compacted 8B-CS Bucketer + Warp-Striped Multi-ab PTX4 + Packed-H32)
-// Breakthroughs combined:
-//   1. Right-side L30 carry collapse: exact 10.744x global average reduction (4096 seeds -> 381.22 classes)
-//   2. Left-Phase Collapse Theorem: absorbing base_h = ((-u0) ^ mid) mod 16 collapses K=4 from 64 -> 22 phases (2.91x!)
-//      and unlocks BITS=18 with (W, jpp)-adaptive per-phase S_lo in {8, 4, 2, 1}
-//   3. V24 Warp-Compacted mid_mask + 8-Byte Streaming-Store Coarse Bucketer (3-inst a_lo prefilter skips 75-87.5% of u0!)
-//   4. V24 Interleaved 4-Probe Hand-Crafted Inline PTX (0 BRA.DIV, single-IMAD d4, __constant__ class tables,
-//      pre-scattered LEA.HI tags, 11+10+SHFL5 = 0 LOP3, 63-64 regs, 0 spill, 48.0 KB SMEM, 2 blk/SM @ 512 thr!)
-//   5. 2-Item Packed L2 Hash Table h_head32[8192] = (e0 | (e1 << 16)) (48 KB/slot x 512 slots = 24 MB; <=12 MB active in L2!)
-//   6. Warp-Striped Multi-ab Pooling (all warps work across all M<=4 pooled ab slots simultaneously -> zero idle warps!)
-//   7. 100% deterministic completeness: overflow direct-verifier fallback + all 9 carry-map rects + rank-def/inconsistent support!
-//
-// Compiles cleanly with BOTH nvcc (-O3 -arch=sm_89 -ptx) AND clang++ (-x cuda --cuda-gpu-arch=sm_89 -S)!
+#include "layout.hpp"
 
-#include <stdint.h>
-
-#ifdef __clang__
-#define DEV __attribute__((device)) __attribute__((always_inline)) inline
-#define KERNEL extern "C" __attribute__((global))
-#define LB(maxt, minb) __attribute__((launch_bounds(maxt, minb)))
-#define SHARED __attribute__((shared))
-#define CONST_MEM __attribute__((constant))
-#define CONST_DEV static constexpr
-#define TID_X() __nvvm_read_ptx_sreg_tid_x()
-#define BID_X() __nvvm_read_ptx_sreg_ctaid_x()
-#define BID_Y() __nvvm_read_ptx_sreg_ctaid_y()
-#define BDIM_X() __nvvm_read_ptx_sreg_ntid_x()
-#define GDIM_X() __nvvm_read_ptx_sreg_nctaid_x()
-#define SYNCTHREADS() asm volatile("bar.sync 0;" ::: "memory")
+#ifdef __CUDACC__
+  #define D __device__ __forceinline__
+  #define K extern "C" __global__
+  #define S __shared__
+  #define SYNC() __syncthreads()
+  #define TID ((u)threadIdx.x)
+  #define BID ((u)blockIdx.x)
+  #define GRID ((u)gridDim.x)
+  #define LAUNCH_1024 __launch_bounds__(1024, 1)
 #else
-#define DEV __device__ __forceinline__
-#define KERNEL extern "C" __global__
-#define LB(maxt, minb) __launch_bounds__(maxt, minb)
-#define SHARED __shared__
-#define CONST_MEM __constant__
-#define CONST_DEV __device__ static constexpr
-#define TID_X() threadIdx.x
-#define BID_X() blockIdx.x
-#define BID_Y() blockIdx.y
-#define BDIM_X() blockDim.x
-#define GDIM_X() gridDim.x
-#define SYNCTHREADS() __syncthreads()
+  #define D __attribute__((device)) __attribute__((always_inline)) inline
+  #define K extern "C" __attribute__((global))
+  #define S __attribute__((shared))
+  #define SYNC() asm volatile("bar.sync 0;" ::: "memory")
+  #define TID __nvvm_read_ptx_sreg_tid_x()
+  #define BID __nvvm_read_ptx_sreg_ctaid_x()
+  #define GRID __nvvm_read_ptx_sreg_nctaid_x()
+  #define LAUNCH_1024 __attribute__((launch_bounds(1024, 1)))
 #endif
 
-static constexpr uint64_t K_MIX1    = 0xBF58476D1CE4E5B9ULL;
-static constexpr uint64_t K_MIX2    = 0x94D049BB133111EBULL;
-static constexpr uint64_t K_SILVER  = 0x6A09E667F3BCC909ULL;
-static constexpr uint64_t K_GOLDEN  = 0x9E3779B97F4A7C15ULL;
-static constexpr uint64_t INV_M1    = 0x96DE1B173F119089ULL;
-static constexpr uint64_t INV_M2    = 0x319642B2D24D8EC3ULL;
-static constexpr uint32_t M2_LO     = (uint32_t)K_MIX2;
-static constexpr uint32_t INV_M1_LO = (uint32_t)INV_M1;
-static constexpr uint32_t INV_M2_LO = (uint32_t)INV_M2;
+extern S u dyn_smem[];
 
-// Unmangled __constant__ symbols accessible via Driver API cuModuleGetGlobal (up to 4 pooled ab units!)
-extern "C" {
-    CONST_MEM uint64_t c_class_off[3072]; // up to 4 ab units x 768 classes = 24 KB in constant cache c[3]
-    CONST_MEM uint32_t c_grp[36];         // 4 x 9 group offsets (relative to c_coff_base[m])
-    CONST_MEM uint64_t c_ab_x0[4];        // ab_x0 for each pooled ab_slot (0..3)
-    CONST_MEM uint32_t c_coff_base[4];    // starting offset in c_class_off for each ab_slot (0..3)
-}
+D u lanemask_lt() { u r; asm("mov.u32 %0, %%lanemask_lt;" : "=r"(r)); return r; }
+D u ld_sh_u8(u addr) { u r; asm volatile("ld.shared.u8 %0, [%1];" : "=r"(r) : "r"(addr) : "memory"); return r; }
+D void st_sh_u8(u addr, u val) { asm volatile("st.shared.u8 [%0], %1;" :: "r"(addr), "r"(val) : "memory"); }
 
-// Weight-sorted K=4 canonical Left-Phase Collapse tables (22 phases total!):
-//   pid 0..1  : weight 4/32 each (25% of blocks)
-//   pid 2..5  : weight 2/32 each (25% of blocks)
-//   pid 6..21 : weight 1/32 each (50% of blocks)
-CONST_DEV uint8_t K4_PID[32] = {
-    0, 2, 6, 7, 8, 9, 3, 1,
-    0, 4,10,11,12,13, 5, 1,
-    0, 2,14,15,16,17, 3, 1,
-    0, 4,18,19,20,21, 5, 1
-};
-CONST_DEV uint8_t K4_U_REP[22] = {
-    0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3
-};
-CONST_DEV uint8_t K4_M_REP[22] = {
-    0, 7, 1, 6, 1, 6, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5
-};
-CONST_DEV uint8_t K4_B_REP[22] = {
-    0, 7, 1, 6,14, 9, 2, 3, 4, 5,13,12,11,10,12,13,10,11,15,14, 9, 8
-};
 
-DEV uint64_t splitMix64(uint64_t x) {
-    x = (x ^ (x >> 30)) * K_MIX1;
-    x = (x ^ (x >> 27)) * K_MIX2;
-    return x ^ (x >> 31);
-}
+static constexpr u SH_FLT = 0u;      // 64.0 KB (524,288-bit filter)
+static constexpr u SH_R0  = 65536u;  // 16.0 KB (4096 u32: h[0..11])
+static constexpr u SH_R1  = 81920u;  // 16.0 KB (4096 u32: h[12..23])
+static constexpr u SH_R2  = 98304u;  //  1.0 KB (512 u16: dh[23..31])
+static constexpr u SH_MB  = 99328u;  //  2.0 KB (32 warps * 4 base slots * 16 B) -> 101,376 B = 99.0 KB exact!
+static constexpr u MAX_CANDS = 1u << 26;
 
-DEV uint16_t ldg_u16(const uint16_t* ptr)    { uint16_t v; asm("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(ptr)); return v; }
-DEV uint64_t ldg_cg_u64(const uint64_t* ptr) { uint64_t v; asm("ld.global.cg.u64 %0, [%1];" : "=l"(v) : "l"(ptr)); return v; }
-DEV uint32_t ldg_cg_u32(const uint32_t* ptr) { uint32_t v; asm("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(ptr)); return v; }
-DEV uint16_t ldg_cg_u16(const uint16_t* ptr) { uint16_t v; asm("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(ptr)); return v; }
-DEV void stg_cs_u64(uint64_t* ptr, uint64_t val) { asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory"); }
-DEV void membar_cta() { asm volatile("membar.cta;" ::: "memory"); }
-DEV void membar_gl()  { asm volatile("membar.gl;"  ::: "memory"); }
-
-DEV uint32_t atomic_add_global(uint32_t* addr, uint32_t val) {
-    uint32_t old; asm volatile("atom.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(addr), "r"(val) : "memory"); return old;
-}
-DEV uint32_t atomic_exch_global(uint32_t* addr, uint32_t val) {
-    uint32_t old; asm volatile("atom.global.exch.b32 %0, [%1], %2;" : "=r"(old) : "l"(addr), "r"(val) : "memory"); return old;
-}
-DEV uint32_t atomic_add_shared_u32(uint32_t* addr, uint32_t val) {
-    uint32_t old;
-    asm volatile("{ .reg .u64 s64; .reg .u32 s32; cvta.to.shared.u64 s64, %1; cvt.u32.u64 s32, s64; atom.shared.add.u32 %0, [s32], %2; }"
-                 : "=r"(old) : "l"(addr), "r"(val) : "memory");
-    return old;
-}
-DEV uint32_t atomic_exch_shared_u32(uint32_t* addr, uint32_t val) {
-    uint32_t old;
-    asm volatile("{ .reg .u64 s64; .reg .u32 s32; cvta.to.shared.u64 s64, %1; cvt.u32.u64 s32, s64; atom.shared.exch.b32 %0, [s32], %2; }"
-                 : "=r"(old) : "l"(addr), "r"(val) : "memory");
-    return old;
-}
-DEV void atomic_or_shared_u32(uint32_t* addr, uint32_t val) {
-    asm volatile("{ .reg .u64 s64; .reg .u32 s32, old; cvta.to.shared.u64 s64, %0; cvt.u32.u64 s32, s64; atom.shared.or.b32 old, [s32], %1; }"
-                 :: "l"(addr), "r"(val) : "memory");
-}
-DEV uint32_t ballot_sync_all(uint32_t pred) {
-    uint32_t m;
-    asm volatile("{ .reg .pred p; setp.ne.u32 p, %1, 0; vote.sync.ballot.b32 %0, p, 0xffffffff; }" : "=r"(m) : "r"(pred));
-    return m;
-}
-DEV uint32_t shfl_idx_u32(uint32_t val, uint32_t src_lane) {
-    uint32_t res;
-    asm("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(res) : "r"(val), "r"(src_lane));
-    return res;
-}
-DEV uint32_t popc_u32(uint32_t x) { uint32_t r; asm("popc.b32 %0, %1;" : "=r"(r) : "r"(x)); return r; }
-
-// Pre-scattered 18-bit tag layout: w_idx at [18..30], b_idx at [0..4] -> (pt >> 16) is exact 4B-aligned byte offset!
-DEV uint32_t pack_tag(uint32_t t) { return ((t & ~31u) << 13) | (t & 31u); }
-
-// Hand-crafted inline PTX: w = gap + off; c = w ^ (w >> 27); d4 = c * (M2_LO << 2) -> EXACT 5 SASS INSTS!
-DEV uint32_t ptx_d4(uint32_t gap_lo, uint32_t gap_hi, uint64_t off) {
-    uint32_t o_lo = (uint32_t)off, o_hi = (uint32_t)(off >> 32), d4;
-    asm("{ .reg .u32 wl, wh, c;\n\t"
-        "  add.cc.u32 wl, %1, %3;\n\t"
-        "  addc.u32 wh, %2, %4;\n\t"
-        "  shf.r.clamp.b32 c, wl, wh, 27;\n\t"
-        "  xor.b32 c, c, wl;\n\t"
-        "  mul.lo.u32 %0, c, 0x4cc447ac; }"
-        : "=r"(d4) : "r"(gap_lo), "r"(gap_hi), "r"(o_lo), "r"(o_hi));
-    return d4;
-}
-
-// Hand-crafted inline PTX: 4-way XOR via LOP3 0x96 + XOR -> EXACT 2 SASS INSTS!
-DEV uint32_t ptx_xor4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    uint32_t r;
-    asm("{ .reg .u32 t;\n\t"
-        "  lop3.b32 t, %1, %2, %3, 0x96;\n\t"
-        "  xor.b32 %0, t, %4; }"
-        : "=r"(r) : "r"(a), "r"(b), "r"(c), "r"(d));
+D u ld_sh_u32(u addr) {
+    u r;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(r) : "r"(addr) : "memory");
     return r;
 }
+D u ld_sh_u16(u addr) {
+    u r;
+    asm volatile("ld.shared.u16 %0, [%1];" : "=r"(r) : "r"(addr) : "memory");
+    return r;
+}
+D void st_sh_u32(u addr, u val) {
+    asm volatile("st.shared.u32 [%0], %1;" :: "r"(addr), "r"(val) : "memory");
+}
+D void st_sh_u16(u addr, u val) {
+    asm volatile("st.shared.u16 [%0], %1;" :: "r"(addr), "r"(val) : "memory");
+}
+D u atomic_exch_g(u* ptr, u val) {
+    u old;
+    asm volatile("atom.global.exch.b32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+    return old;
+}
+D u atomic_add_g(u* ptr, u val) {
+    u old;
+    asm volatile("atom.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+    return old;
+}
+D u atomic_or_sh(u addr, u val) {
+    u old;
+    asm volatile("atom.shared.or.b32 %0, [%1], %2;" : "=r"(old) : "r"(addr), "r"(val) : "memory");
+    return old;
+}
+D u atomic_add_sh(u addr, u val) {
+    u old;
+    asm volatile("atom.shared.add.u32 %0, [%1], %2;" : "=r"(old) : "r"(addr), "r"(val) : "memory");
+    return old;
+}
+D u shfl_idx(u val, u src) {
+    u r;
+    asm("shfl.sync.idx.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(r) : "r"(val), "r"(src));
+    return r;
+}
+D u ballot_sync(u pred) {
+    u r;
+    asm("{\n\t.reg .pred p;\n\tsetp.ne.u32 p, %1, 0;\n\tvote.sync.ballot.b32 %0, p, 0xffffffff;\n\t}"
+        : "=r"(r) : "r"(pred));
+    return r;
+}
+D u popc32(u x) {
+    u r;
+    asm("popc.b32 %0, %1;" : "=r"(r) : "r"(x));
+    return r;
+}
+D u bfind32(u x) {
+    u r;
+    asm("bfind.u32 %0, %1;" : "=r"(r) : "r"(x));
+    return r;
+}
+D u umulhi(u a, u b) {
+    u r;
+    asm("mul.hi.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+D void record(U x, U* out, u* cnt) {
+    u cur;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(cur) : "l"(cnt));
+    if (cur > NOUT) return;
+    u old = atomic_add_g(cnt, 1u);
+    if (old < NOUT) out[old] = x;
+}
+D U inv30(U a) { return a ^ (a >> 30) ^ (a >> 60); }
+D U base_b8(Base b, u i6) { return b.b ^ (U(i6) << 31) ^ (U(i6) << 4); }
+D U mix2(U b) { return M2 * (b ^ (b >> 27)); }
 
-// Batched 4-way SHFL in one asm block (zero BRA.DIV!)
-DEV void ptx_shfl4(
-    uint32_t r_lut5, uint32_t l0, uint32_t l1, uint32_t l2, uint32_t l3,
-    uint32_t& v0, uint32_t& v1, uint32_t& v2, uint32_t& v3
-) {
-    asm("shfl.sync.idx.b32 %0, %4, %5, 31, 0xffffffff;\n\t"
-        "shfl.sync.idx.b32 %1, %4, %6, 31, 0xffffffff;\n\t"
-        "shfl.sync.idx.b32 %2, %4, %7, 31, 0xffffffff;\n\t"
-        "shfl.sync.idx.b32 %3, %4, %8, 31, 0xffffffff;"
-        : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3)
-        : "r"(r_lut5), "r"(l0), "r"(l1), "r"(l2), "r"(l3));
+D bool check_full(const Lookups* tab, U d, U h) {
+    U v = tab->target;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        v ^= tab->full[256 * i + ((d >> (8 * i)) & 255u)]
+           ^ tab->full[256 * (i + 8) + ((h >> (8 * i)) & 255u)];
+    }
+    return v == 0;
 }
 
-// Batched 4-way bit-test + ballot in one asm block (zero BRA.DIV, zero extra ISETP!)
-DEV void ptx_ballot4(
-    uint32_t w0, uint32_t p0, uint32_t w1, uint32_t p1,
-    uint32_t w2, uint32_t p2, uint32_t w3, uint32_t p3,
-    uint32_t& m0, uint32_t& m1, uint32_t& m2, uint32_t& m3
-) {
-    asm("{ .reg .u32 r0, r1, r2, r3, b0, b1, b2, b3; .reg .pred q0, q1, q2, q3;\n\t"
-        "  shf.r.wrap.b32 r0, %4, 0, %5;\n\t"
-        "  shf.r.wrap.b32 r1, %6, 0, %7;\n\t"
-        "  shf.r.wrap.b32 r2, %8, 0, %9;\n\t"
-        "  shf.r.wrap.b32 r3, %10, 0, %11;\n\t"
-        "  and.b32 b0, r0, 1; setp.ne.u32 q0, b0, 0;\n\t"
-        "  and.b32 b1, r1, 1; setp.ne.u32 q1, b1, 0;\n\t"
-        "  and.b32 b2, r2, 1; setp.ne.u32 q2, b2, 0;\n\t"
-        "  and.b32 b3, r3, 1; setp.ne.u32 q3, b3, 0;\n\t"
-        "  vote.sync.ballot.b32 %0, q0, 0xffffffff;\n\t"
-        "  vote.sync.ballot.b32 %1, q1, 0xffffffff;\n\t"
-        "  vote.sync.ballot.b32 %2, q2, 0xffffffff;\n\t"
-        "  vote.sync.ballot.b32 %3, q3, 0xffffffff; }"
-        : "=r"(m0), "=r"(m1), "=r"(m2), "=r"(m3)
-        : "r"(w0), "r"(p0), "r"(w1), "r"(p1), "r"(w2), "r"(p2), "r"(w3), "r"(p3));
+K void verify_cands(const Lookups* __restrict__ tab, const U* __restrict__ cands, u ncands, U* out, u* cnt) {
+    u idx = BID * 256u + TID;
+    u stride = GRID * 256u;
+    for (u i = idx; i < ncands; i += stride) {
+        U full = cands[i];
+        U x = inv30(full * I1);
+        U y = x + G;
+        U ap = y ^ (y >> 30);
+        if (check_full(tab, mix2(full), mix2(ap * M1))) record(x, out, cnt);
+    }
 }
 
-DEV uint32_t ptx_ballot1(uint32_t w, uint32_t p) {
-    uint32_t m;
-    asm("{ .reg .u32 r, b; .reg .pred q;\n\t"
-        "  shf.r.wrap.b32 r, %1, 0, %2;\n\t"
-        "  and.b32 b, r, 1; setp.ne.u32 q, b, 0;\n\t"
-        "  vote.sync.ballot.b32 %0, q, 0xffffffff; }"
-        : "=r"(m) : "r"(w), "r"(p));
-    return m;
-}
-
-DEV uint64_t delta_12(uint32_t j) {
-    uint64_t d = (uint64_t)j << 52;
-    return d ^ (d >> 30) ^ (d >> 60);
-}
-
-DEV uint64_t gap_term_12(uint64_t x0, uint32_t carry) {
-    constexpr uint64_t gmask = (1ULL << 18) - 1ULL;
-    uint64_t s = ((x0 >> 4)  + (K_GOLDEN >> 4)  + (carry & 1u)) & gmask;
-    uint64_t t = ((x0 >> 34) + (K_GOLDEN >> 34) + (carry >> 1)) & gmask;
-    return ((s ^ t) << 4) | (t << 34);
-}
-
-struct LUTData18 {
-    uint32_t left_lut[3][512];   // p_lo[0..24] -> 18-bit tag
-    uint32_t rlut11_0[2048];     // d32[0..10]  -> 18-bit tag (8 KB in SMEM)
-    uint32_t rlut10_11[1024];    // d32[11..20] -> 18-bit tag (4 KB in SMEM)
-    uint32_t rlut5_21[32];       // d32[21..25] -> 18-bit tag (SHFL5 in warp lanes!)
-    uint32_t mid_lut[5][128];    // dm[0..30]   -> 18-bit tag
-    uint32_t target_tag;
-    uint32_t col_dr_mask;
-};
-
-// ==================== STAGE 1A: WARP-COMPACTED mid_mask + 8-BYTE STREAMING COARSE BUCKET ====================
-// 3-inst a_lo prefilter + warp compaction skips 75-87.5% of u0 math; single 8B st.global.cs.u64 write!
-// Grid: dim3(32, t_len), Block: 256 (8 warps x 1024 vs/warp = all 2^18 vs values).
-KERNEL void bucket_coarse_k4_vs(
-    uint64_t ab_x0,
-    uint32_t ab_slot,
-    uint32_t s0, uint32_t s_len,
-    uint32_t t0, uint32_t t_len,
-    uint32_t v_hi_shift,
-    uint32_t lin_start,
-    uint32_t lin_count,
-    uint32_t mid_mask,
-    uint32_t coarse_cap,
-    uint32_t* __restrict__ c_counts,
-    uint64_t* __restrict__ out_coarse,
-    uint64_t* __restrict__ ovf_jobs,
-    uint32_t* __restrict__ ovf_cnt,
-    uint32_t ovf_cap
-) {
-    constexpr uint64_t STEP_A    = K_MIX1 << 4;
-    constexpr uint32_t STEP_LO   = (uint32_t)(K_MIX1 << 4);
-    constexpr uint32_t STEP_LO32 = STEP_LO * 32u;
-
-    SHARED uint32_t s_q[8][64]; // 8 warps/block x 64 entries = 2 KB SMEM
-    uint32_t ti = BID_Y();
-    if (ti >= t_len) return;
-    uint32_t t = t0 + ti;
-    uint32_t wid = TID_X() >> 5, lane = TID_X() & 31u;
-    uint32_t lane_lt = (1u << lane) - 1u;
-    uint32_t warp_id = BID_X() * (BDIM_X() >> 5) + wid;
-    uint32_t vs_start = warp_id << 10;
-    if (vs_start >= (1u << 18)) return;
-
-    uint64_t a_t = ((ab_x0 ^ (ab_x0 >> 30)) | ((uint64_t)t << 34)) * K_MIX1;
-    uint32_t a_lo = (uint32_t)a_t + (vs_start + lane) * STEP_LO;
-    uint32_t s_end = s0 + s_len;
-    uint32_t phase_shift = 31u - v_hi_shift;
-    uint64_t t_slot_bits = ((uint64_t)t << 18) | ((uint64_t)ab_slot << 43);
-    uint64_t ovf_t_slot  = ((uint64_t)t << 18) | ((uint64_t)ab_slot << 36);
-
-    uint32_t r_pid = (uint32_t)K4_PID[lane];
-    uint32_t* wq = s_q[wid];
-    uint32_t q_len = 0u;
-
-    auto flush_u0 = [&](uint32_t n) {
-        uint32_t active = (lane < n) ? 1u : 0u;
-        uint32_t vs = active ? wq[lane] : 0u;
-        uint32_t s = vs ^ t;
-        uint64_t a = a_t + (uint64_t)vs * STEP_A;
-        uint64_t b = a ^ (a >> 27);
-        uint32_t high = (uint32_t)(a >> 52);
-        uint32_t mid  = (uint32_t)((a >> 25) & 4095u);
-        uint32_t b_lo = (uint32_t)b & 0x1FFFFFFu;
-        uint32_t b_hi_sub = ((uint32_t)(b >> 25) & 0xFFFFF000u) ^ ((high & 15u) << 27);
-        uint32_t u0 = INV_M2_LO * (uint32_t)(((uint64_t)b_lo * K_MIX2) >> 25) + b_hi_sub;
-        uint32_t pid = shfl_idx_u32(r_pid, ((u0 & 3u) << 3) | (mid & 7u));
-        if (active) {
-            uint32_t base_h = ((-u0) ^ mid) & 15u;
-            uint32_t u_adj = (u0 + (base_h << 27)) & 0x7FFFFFFFu;
-            uint32_t rel = ((pid << phase_shift) | (u_adj >> v_hi_shift)) - lin_start;
-            if (rel < lin_count) {
-                uint32_t cbin = rel >> 7;
-                uint32_t pos = atomic_add_global(&c_counts[cbin], 1u);
-                if (pos < coarse_cap) {
-                    stg_cs_u64(&out_coarse[(uint64_t)cbin * coarse_cap + pos],
-                               (uint64_t)s | t_slot_bits | ((uint64_t)(rel & 127u) << 36));
-                } else {
-                    uint32_t op = atomic_add_global(ovf_cnt, 1u);
-                    if (op < ovf_cap) ovf_jobs[op] = (uint64_t)s | ovf_t_slot;
-                }
+K void direct(const Lookups* __restrict__ tab, const Base* __restrict__ bases,
+              U* out, u* cnt, u lo, u hi) {
+    S u lut[4096];
+    u tid = TID;
+    for (u i = tid; i < 4096u; i += BUILD_THR) lut[i] = tab->direct[i];
+    SYNC();
+    u t32 = (u)tab->target ^ (u)(tab->target >> 32);
+    for (u j = lo + BID; j < hi; j += GRID) {
+        U b0 = base_b8(bases[j >> 6], j & 63u);
+        for (u h = tid; h <= L14; h += BUILD_THR) {
+            U b = b0 | (U(h) << 50);
+            U x = inv30(b * I1);
+            U y = x + G;
+            U d = mix2(b);
+            U e = mix2((y ^ (y >> 30)) * M1);
+            u a = t32;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                a ^= lut[256 * i + ((d >> (8 * i)) & 255u)]
+                   ^ lut[256 * (i + 8) + ((e >> (8 * i)) & 255u)];
             }
+            if (!a && check_full(tab, d, e)) record(x, out, cnt);
         }
-    };
-
-    #pragma unroll 4
-    for (uint32_t step = 0; step < 32u; ++step) {
-        uint32_t vs = vs_start + (step << 5) + lane;
-        uint32_t m3 = (a_lo >> 25) & 7u;
-        uint32_t s = vs ^ t;
-        uint32_t ok = ((mid_mask >> m3) & 1u) & (uint32_t)(s >= s0 && s < s_end);
-        uint32_t mask = ballot_sync_all(ok);
-        if (mask) {
-            if (ok) wq[q_len + popc_u32(mask & lane_lt)] = vs;
-            q_len += popc_u32(mask);
-            if (q_len >= 32u) {
-                flush_u0(32u);
-                q_len -= 32u;
-                if (lane < q_len) wq[lane] = wq[lane + 32u];
-            }
-        }
-        a_lo += STEP_LO32;
-    }
-    if (q_len > 0u) flush_u0(q_len);
-}
-
-// ==================== STAGE 1B: 8-BYTE DIRECT 2D COARSE BUCKET (for tiny boundary strips & self-tests) ====================
-KERNEL void bucket_coarse_k4_direct(
-    uint64_t ab_x0,
-    uint32_t ab_slot,
-    uint32_t s0, uint32_t s_len,
-    uint32_t t0, uint32_t t_len,
-    uint32_t v_hi_shift,
-    uint32_t lin_start,
-    uint32_t lin_count,
-    uint32_t mid_mask,
-    uint32_t coarse_cap,
-    uint32_t* __restrict__ c_counts,
-    uint64_t* __restrict__ out_coarse,
-    uint64_t* __restrict__ ovf_jobs,
-    uint32_t* __restrict__ ovf_cnt,
-    uint32_t ovf_cap
-) {
-    uint32_t si = BID_X() * BDIM_X() + TID_X();
-    uint32_t ti = BID_Y();
-    if (si >= s_len || ti >= t_len) return;
-    uint32_t s = s0 + si;
-    uint32_t t = t0 + ti;
-    uint64_t x0 = ab_x0 | ((uint64_t)s << 4) | ((uint64_t)t << 34);
-
-    uint64_t a = (x0 ^ (x0 >> 30)) * K_MIX1;
-    uint32_t mid = (uint32_t)((a >> 25) & 4095u);
-    if (!((mid_mask >> (mid & 7u)) & 1u)) return;
-    uint64_t b = a ^ (a >> 27);
-    uint32_t high = (uint32_t)(a >> 52);
-    uint32_t b_lo = (uint32_t)b & 0x1FFFFFFu;
-    uint32_t b_hi_sub = ((uint32_t)(b >> 25) & 0xFFFFF000u) ^ ((high & 15u) << 27);
-    uint32_t u0 = INV_M2_LO * (uint32_t)(((uint64_t)b_lo * K_MIX2) >> 25) + b_hi_sub;
-    uint32_t pid = (uint32_t)K4_PID[((u0 & 3u) << 3) | (mid & 7u)];
-    uint32_t base_h = ((-u0) ^ mid) & 15u;
-    uint32_t u_adj = (u0 + (base_h << 27)) & 0x7FFFFFFFu;
-    uint32_t lin = (pid << (31u - v_hi_shift)) | (u_adj >> v_hi_shift);
-    uint32_t rel = lin - lin_start;
-    if (rel >= lin_count) return;
-
-    uint32_t cbin = rel >> 7;
-    uint32_t pos = atomic_add_global(&c_counts[cbin], 1u);
-    if (pos < coarse_cap) {
-        stg_cs_u64(&out_coarse[(uint64_t)cbin * coarse_cap + pos],
-                   (uint64_t)s | ((uint64_t)t << 18) | ((uint64_t)(rel & 127u) << 36) | ((uint64_t)ab_slot << 43));
-    } else {
-        uint32_t op = atomic_add_global(ovf_cnt, 1u);
-        if (op < ovf_cap) ovf_jobs[op] = (uint64_t)s | ((uint64_t)t << 18) | ((uint64_t)ab_slot << 36);
     }
 }
 
-// ==================== STAGE 2: MULTI-ab L2-RESIDENT SMEM FINE SCATTER (single 8B coalesced read!) ====================
-KERNEL void scatter_fine_smem(
-    uint32_t bin_start,
-    uint32_t coarse_cap,
-    uint32_t num_ab,
-    const uint32_t* __restrict__ c_counts,
-    const uint32_t* __restrict__ bin_out_bases,
-    const uint64_t* __restrict__ in_coarse,
-    uint32_t* __restrict__ fine_offsets,
-    uint32_t* __restrict__ fine_counts,
-    uint64_t* __restrict__ out_fine
-) {
-    SHARED uint32_t s_cnt[512];
-    SHARED uint32_t s_off[512];
+K void build_wave(const Lookups* __restrict__ tab,
+                  const Job* __restrict__ jobs,
+                  u* __restrict__ all_heads,
+                  u* __restrict__ all_next,
+                  u* __restrict__ all_filters,
+                  u* __restrict__ all_coll_k,
+                  u* __restrict__ all_coll_v,
+                  u* __restrict__ slot_m,
+                  u wave_start, u wn, u B, u width) {
+    u slot = BID;
+    if (slot >= wn) return;
+    u tid = TID;
 
-    uint32_t b = BID_X();
-    uint32_t cbin = bin_start + b;
-    uint32_t cnt = c_counts[cbin];
-    if (cnt > coarse_cap) cnt = coarse_cap;
-    uint32_t out_base = bin_out_bases[b];
-    uint32_t tid = TID_X(), bdim = BDIM_X();
-    uint32_t nsub = 128u * num_ab;
-
-    for (uint32_t i = tid; i < nsub; i += bdim) s_cnt[i] = 0u;
-    SYNCTHREADS();
-
-    const uint64_t* src = in_coarse + (uint64_t)cbin * coarse_cap;
-
-    for (uint32_t i = tid; i < cnt; i += bdim) {
-        uint64_t val = src[i];
-        uint32_t sb = (uint32_t)((val >> 36) & 127ULL) * num_ab + (uint32_t)((val >> 43) & 3ULL);
-        atomic_add_shared_u32(&s_cnt[sb], 1u);
-    }
-    SYNCTHREADS();
-
+    for (u i = tid; i < 1280u; i += BUILD_THR) st_sh_u32(65536u + i * 4u, tab->W[i]);
+    for (u i = tid; i < (HEADS / 32u); i += BUILD_THR) st_sh_u32(i * 4u, 0u);
     if (tid == 0) {
-        uint32_t acc = 0u;
-        for (uint32_t sb = 0; sb < nsub; ++sb) { s_off[sb] = acc; acc += s_cnt[sb]; }
+        st_sh_u32(65536u + 5120u, 0u);
+        slot_m[slot] = jobs[wave_start + slot].first * 64u;
     }
-    SYNCTHREADS();
+    SYNC();
 
-    uint32_t fbase = b * nsub;
-    for (uint32_t sb = tid; sb < nsub; sb += bdim) {
-        fine_counts[fbase + sb] = s_cnt[sb];
-        fine_offsets[fbase + sb] = out_base + s_off[sb];
-    }
-    SYNCTHREADS();
+    Job j = jobs[wave_start + slot];
+    u* heads = all_heads + (U)slot * HEADS;
+    u* next = all_next + (U)slot * MAX_WIDTH;
+    u* coll_k = all_coll_k + (U)slot * MAX_WIDTH;
+    u* coll_v = all_coll_v + (U)slot * MAX_WIDTH;
+    u odd = tab->odd;
+    u B_ext = B ^ ((B & 128u) << 1);
 
-    for (uint32_t i = tid; i < cnt; i += bdim) {
-        uint64_t val = src[i];
-        uint32_t sb = (uint32_t)((val >> 36) & 127ULL) * num_ab + (uint32_t)((val >> 43) & 3ULL);
-        uint32_t pos = atomic_add_shared_u32(&s_off[sb], 1u);
-        out_fine[out_base + pos] = val & 0xFFFFFFFFFULL;
-    }
-}
-
-// ==================== STAGE 3: V24 WARP-STRIPED MULTI-ab PTX4 + PACKED-H32 PROBE KERNEL ====================
-template<int NITEMS, int V_HI_SHIFT, bool POOLED>
-DEV void probe_b18_impl(
-    uint32_t num_ab,
-    uint32_t lin_batch_start,
-    const LUTData18* __restrict__ lut,
-    const uint32_t* __restrict__ fine_offsets,
-    const uint32_t* __restrict__ fine_counts,
-    const uint64_t* __restrict__ fine_jobs,
-    const uint16_t* __restrict__ g_keys16,
-    uint32_t* __restrict__ g_l2_pool32,
-    uint32_t* __restrict__ g_l2_locks,
-    uint64_t* __restrict__ out_cands,
-    uint32_t* __restrict__ out_cand_counts,
-    uint32_t shard_cap
-) {
-    constexpr uint32_t SIZE = 4096u, MASK_N = 4095u, MASK_T = 0x7FFFFFFFu;
-    constexpr uint32_t HBITS = 13, NUM_HBUCKETS = 8192u, HMASK = 8191u;
-    constexpr uint32_t BITSET_WORDS = 8192u, TAG_MASK = 0x3FFFFu;
-    constexpr uint32_t G_HI0 = (uint32_t)((K_GOLDEN >> 52) & 1ULL);
-    constexpr uint32_t LO_MASK = (NITEMS - SIZE) - 1u;
-    constexpr uint32_t PHASE_SHIFT = 31u - V_HI_SHIFT;
-    constexpr uint32_t VHI_MASK = (1u << PHASE_SHIFT) - 1u;
-
-    uint32_t rel = BID_X();
-    uint32_t fbase = POOLED ? (rel * num_ab) : rel;
-    uint32_t c0 = fine_counts[fbase];
-    uint32_t c1 = (POOLED && num_ab > 1u) ? fine_counts[fbase + 1u] : 0u;
-    uint32_t c2 = (POOLED && num_ab > 2u) ? fine_counts[fbase + 2u] : 0u;
-    uint32_t c3 = (POOLED && num_ab > 3u) ? fine_counts[fbase + 3u] : 0u;
-    uint32_t pw1 = (c0 + 31u) >> 5;
-    uint32_t pw2 = pw1 + ((c1 + 31u) >> 5);
-    uint32_t pw3 = pw2 + ((c2 + 31u) >> 5);
-    uint32_t total_w = POOLED ? (pw3 + ((c3 + 31u) >> 5)) : pw1;
-    if (total_w == 0u) return;
-
-    uint32_t lin = lin_batch_start + rel;
-    uint32_t pid = lin >> PHASE_SHIFT;
-    uint32_t v_base = (lin & VHI_MASK) << V_HI_SHIFT;
-    uint32_t u_rep = (uint32_t)K4_U_REP[pid];
-    uint32_t m_rep = (uint32_t)K4_M_REP[pid];
-    uint32_t b_rep = (uint32_t)K4_B_REP[pid];
-
-    uint32_t tid = TID_X(), bdim = BDIM_X();
-    uint32_t wid = tid >> 5, lane = tid & 31u, nwarps = bdim >> 5;
-    uint32_t lane_mask_lt = (1u << lane) - 1u;
-    uint32_t shard = (rel + wid) & 63u;
-
-    SHARED uint32_t s_slot;
-    SHARED uint32_t s_next_w;
-    if (tid == 0) {
-        uint32_t sl = rel & 511u;
-        while (atomic_exch_global(&g_l2_locks[sl], 1u) != 0u) sl = (sl + 1u) & 511u;
-        s_slot = sl;
-        if constexpr (POOLED) s_next_w = 0u;
-    }
-    SYNCTHREADS();
-
-    uint32_t* slot32   = g_l2_pool32 + ((uint64_t)s_slot * 12288ULL);
-    uint16_t* h_next   = reinterpret_cast<uint16_t*>(slot32);
-    uint32_t* h_head32 = slot32 + 4096u;
-
-    extern SHARED uint32_t dyn_smem[];
-    uint32_t* g_head32 = dyn_smem;
-    uint32_t* s_mlut   = dyn_smem + NUM_HBUCKETS;
-    uint32_t* s_bitset = dyn_smem;
-    uint32_t* s_rlut32 = s_bitset + BITSET_WORDS;
-    uint32_t* s_wq     = (s_rlut32 + 3072u) + (wid << 6);
-
-    uint32_t col_dr = lut->col_dr_mask & TAG_MASK;
-
-    // 1. Build 2-item packed L2 hash table h_head32[8192] + h_next[NITEMS]
-    for (uint32_t i = tid; i < NUM_HBUCKETS; i += bdim) g_head32[i] = 0xFFFFu;
-    for (uint32_t i = tid; i < 640u; i += bdim) s_mlut[i] = lut->mid_lut[i >> 7][i & 127u] & TAG_MASK;
-    SYNCTHREADS();
-
-    for (uint32_t i = tid; i < NITEMS; i += bdim) {
-        uint32_t v = (v_base + i) & MASK_T;
-        uint32_t h_lo = ((((v - u_rep) & 15u) ^ m_rep) - b_rep) & 15u;
-        uint32_t dm = (v * M2_LO + ((h_lo * M2_LO) << 27)) & MASK_T;
-        uint32_t tag = (s_mlut[dm & 127u] ^ s_mlut[128u + ((dm >> 7) & 127u)] ^
-                        s_mlut[256u + ((dm >> 14) & 127u)] ^ s_mlut[384u + ((dm >> 21) & 127u)] ^
-                        s_mlut[512u + ((dm >> 28) & 7u)]) & TAG_MASK;
-        if (v & 1u) tag ^= col_dr;
-        h_next[i] = (uint16_t)atomic_exch_shared_u32(&g_head32[tag & HMASK], (((tag >> HBITS) & 7u) << 13) | i);
-    }
-    membar_cta();
-    SYNCTHREADS();
-    for (uint32_t b = tid; b < NUM_HBUCKETS; b += bdim) {
-        uint32_t e0 = g_head32[b];
-        uint32_t e1 = (e0 != 0xFFFFu) ? (uint32_t)ldg_cg_u16(&h_next[e0 & 0x1FFFu]) : 0xFFFFu;
-        h_head32[b] = e0 | (e1 << 16);
-    }
-    membar_cta();
-    SYNCTHREADS();
-
-    // 2. Populate EXACT 18-bit s_bitset (32 KB) + pre-scattered 11+10 rlut (12 KB)
-    for (uint32_t i = tid; i < BITSET_WORDS; i += bdim) s_bitset[i] = 0u;
-    SYNCTHREADS();
-    for (uint32_t i = tid; i < NITEMS; i += bdim) {
-        uint32_t v = (v_base + i) & MASK_T;
-        uint32_t h_lo = ((((v - u_rep) & 15u) ^ m_rep) - b_rep) & 15u;
-        uint32_t dm = (v * M2_LO + ((h_lo * M2_LO) << 27)) & MASK_T;
-        uint32_t tag = (s_mlut[dm & 127u] ^ s_mlut[128u + ((dm >> 7) & 127u)] ^
-                        s_mlut[256u + ((dm >> 14) & 127u)] ^ s_mlut[384u + ((dm >> 21) & 127u)] ^
-                        s_mlut[512u + ((dm >> 28) & 7u)]) & TAG_MASK;
-        if (v & 1u) tag ^= col_dr;
-        atomic_or_shared_u32(&s_bitset[tag >> 5], 1u << (tag & 31u));
-    }
-    SYNCTHREADS();
-    for (uint32_t i = tid; i < 2048u; i += bdim) s_rlut32[i] = pack_tag(lut->rlut11_0[i] & TAG_MASK);
-    for (uint32_t i = tid; i < 1024u; i += bdim) s_rlut32[2048u + i] = pack_tag(lut->rlut10_11[i] & TAG_MASK);
-    SYNCTHREADS();
-
-    uint32_t r_lut5 = pack_tag(lut->rlut5_21[lane] & TAG_MASK);
-    uint32_t col_dr_p = pack_tag(col_dr);
-    const char* s_bitset_bytes = reinterpret_cast<const char*>(s_bitset);
-    const char* s_rlut0_bytes  = reinterpret_cast<const char*>(s_rlut32);
-    const char* s_rlut1_bytes  = reinterpret_cast<const char*>(s_rlut32 + 2048u);
-
-    // 3. Warp-striped multi-ab probe (dynamic SMEM work-stealing for POOLED=true eliminates cls-imbalance idle tails!)
-    uint32_t gw_next = wid;
-    for (;;) {
-        uint32_t gw;
-        if constexpr (POOLED) {
-            gw = (lane == 0u) ? atomic_add_shared_u32(&s_next_w, 1u) : 0u;
-            gw = shfl_idx_u32(gw, 0u);
+    for (u w = tid; w < width; w += BUILD_THR) {
+        U d = M2 * (j.T + w + (U(w ^ B_ext) << 27));
+        u pk = ld_sh_u32(65536u + ((u)d & 255u) * 4u)
+             ^ ld_sh_u32(65536u + (256u + (((u)d >> 8) & 255u)) * 4u)
+             ^ ld_sh_u32(65536u + (512u + (((u)d >> 16) & 255u)) * 4u)
+             ^ ld_sh_u32(65536u + (768u + (((u)d >> 24) & 255u)) * 4u)
+             ^ ld_sh_u32(65536u + (1024u + ((u)(d >> 32) & 15u)) * 4u);
+        if (w & 1u) pk ^= odd;
+        u f_addr = pk >> 16;
+        u bpos   = pk & 31u;
+        u key    = bpos | (f_addr << 3);
+        u entry  = w | (((pk >> 5) & 0xFFu) << 15);
+        u bit    = 1u << bpos;
+        u old    = atomic_or_sh(f_addr, bit);
+        if ((old & bit) == 0u) {
+            heads[key] = entry;
         } else {
-            gw = gw_next;
-            gw_next += nwarps;
+            u pos = atomic_add_sh(65536u + 5120u, 1u);
+            coll_k[pos] = key;
+            coll_v[pos] = entry;
         }
-        if (gw >= total_w) break;
-        uint32_t m = POOLED ? ((gw >= pw1) + (gw >= pw2) + (gw >= pw3)) : 0u;
-        uint32_t local_w = POOLED ? (gw - (m == 0u ? 0u : (m == 1u ? pw1 : (m == 2u ? pw2 : pw3)))) : gw;
-        uint32_t job_count = POOLED ? (m == 0u ? c0 : (m == 1u ? c1 : (m == 2u ? c2 : c3))) : c0;
-        uint32_t job_start = fine_offsets[fbase + m];
-        uint32_t jb_warp = local_w << 5;
-        uint32_t jb = jb_warp + lane;
-        uint32_t active = (jb < job_count) ? 1u : 0u;
-        uint32_t active_mask = ballot_sync_all(active);
+    }
+    asm volatile("membar.cta;" ::: "memory");
+    SYNC();
 
-        uint64_t ab_x0 = POOLED ? c_ab_x0[m] : c_ab_x0[0];
-        uint32_t coff_base = POOLED ? c_coff_base[m] : 0u;
-        const uint32_t* grp = POOLED ? (c_grp + m * 9u) : c_grp;
-        const uint16_t* keys16 = POOLED ? (g_keys16 + ((uint64_t)m << 12)) : g_keys16;
+    u ncoll = ld_sh_u32(65536u + 5120u);
+    for (u i = tid; i < ncoll; i += BUILD_THR) {
+        u key = coll_k[i];
+        u entry = coll_v[i];
+        u prev = atomic_exch_g(heads + key, entry | 0x80000000u);
+        next[entry & 0x7FFFu] = prev;
+    }
 
-        uint64_t st = ldg_cg_u64(&fine_jobs[job_start + (active ? jb : 0u)]);
-        uint32_t s = (uint32_t)(st & 0x3FFFFULL);
-        uint32_t t = (uint32_t)((st >> 18) & 0x3FFFFULL);
-        uint64_t x0 = ab_x0 | ((uint64_t)s << 4) | ((uint64_t)t << 34);
+    u* g_flt = all_filters + (U)slot * (HEADS / 32u);
+    for (u i = tid; i < (HEADS / 32u); i += BUILD_THR) g_flt[i] = ld_sh_u32(i * 4u);
+}
 
-        uint64_t a = (x0 ^ (x0 >> 30)) * K_MIX1;
-        uint64_t b = a ^ (a >> 27);
-        uint32_t high = (uint32_t)(a >> 52);
-        uint32_t mid  = (uint32_t)((a >> 25) & MASK_N);
-        uint64_t p0 = (b ^ ((uint64_t)(high & 15u) << 52)) * K_MIX2;
-        uint32_t u0 = (uint32_t)(INV_M2_LO * (uint32_t)(p0 >> 25) - (uint32_t)((b >> 25) & MASK_N));
-        uint32_t lo_rel = u0 & LO_MASK;
-        uint32_t p_lo = (uint32_t)p0;
-        uint32_t base0_raw = (lut->target_tag
-                            ^ lut->left_lut[0][p_lo & 511u]
-                            ^ lut->left_lut[1][(p_lo >> 9) & 511u]
-                            ^ lut->left_lut[2][(p_lo >> 18) & 511u]) & TAG_MASK;
-        if ((u0 ^ mid ^ high) & 1u) base0_raw ^= col_dr;
-        uint32_t base0 = pack_tag(base0_raw);
+D u carry_type16(u p) { return (p == L16) ? 2u : (p >> 16); }
 
-        uint32_t lo_high = lo_rel | (high << 16);
-        uint32_t warp_job_base = job_start + jb_warp;
+// 4x interleaved 12+12 SMEM-LUT PTX probes: 128-bit v4 load, h4=(M2_lo<<2), sign-bit bpos, shf.l.clamp mask4!
 
-        auto check_entry = [&](uint32_t entry, uint32_t want_hi, uint32_t s_lo, uint32_t s_high,
-                               uint32_t s_mid, uint32_t e_idx, uint32_t src) {
-            uint32_t idx = entry & 0x1FFFu;
-            if ((entry >> 13) == want_hi) {
-                uint32_t l = idx - s_lo;
-                if (l < SIZE) {
-                    uint32_t j = (((s_mid ^ l) - s_high) * INV_M1_LO) & MASK_N;
-                    if ((uint32_t)ldg_u16(&keys16[j]) == e_idx) {
-                        uint64_t st2 = fine_jobs[warp_job_base + src];
-                        uint64_t sx0 = ab_x0 | ((st2 & 0x3FFFFULL) << 4) | (((st2 >> 18) & 0x3FFFFULL) << 34);
-                        uint32_t pos = atomic_add_global(&out_cand_counts[shard], 1u);
-                        if (pos < shard_cap) out_cands[(uint64_t)shard * shard_cap + pos] = sx0 ^ delta_12(j);
-                    }
-                }
-            }
-        };
 
-        auto drain = [&](uint32_t n_pop) {
-            uint32_t valid_pop = (lane < n_pop) ? 1u : 0u;
-            uint32_t packed = valid_pop ? s_wq[lane] : 0u;
-            uint32_t src   = packed & 31u;
-            uint32_t e_idx = (packed >> 5) & 1023u;
-            uint32_t tag16 = packed >> 15;
-            uint32_t s_lh  = shfl_idx_u32(lo_high, src);
-            uint32_t s_mid = shfl_idx_u32(mid, src);
-            if (valid_pop) {
-                uint32_t s_lo = s_lh & LO_MASK, s_high = s_lh >> 16;
-                uint32_t want_hi = (tag16 >> HBITS) & 7u;
-                uint32_t h32 = ldg_cg_u32(&h_head32[tag16 & HMASK]);
-                uint32_t e0 = h32 & 0xFFFFu;
-                if (e0 != 0xFFFFu) {
-                    check_entry(e0, want_hi, s_lo, s_high, s_mid, e_idx, src);
-                    uint32_t e1 = h32 >> 16;
-                    if (e1 != 0xFFFFu) {
-                        check_entry(e1, want_hi, s_lo, s_high, s_mid, e_idx, src);
-                        uint32_t entry = (uint32_t)ldg_cg_u16(&h_next[e1 & 0x1FFFu]);
-                        while (entry != 0xFFFFu) {
-                            check_entry(entry, want_hi, s_lo, s_high, s_mid, e_idx, src);
-                            entry = (uint32_t)ldg_cg_u16(&h_next[entry & 0x1FFFu]);
+D void ptx_probe14_lr_x4_nom_raw(u B0_20, u c0, const u* lp, u bias,
+                                 u& pk0, u& pk1, u& pk2, u& pk3, u& mask4) {
+    asm(
+        "{\n\t"
+        ".reg .u32 m0, m1, m2, m3, T0, T1, T2, T3, a0, a1, a2, a3, b0, b1, b2, b3, h0, h1, h2, h3;\n\t"
+        ".reg .u32 i0, i1, i2, i3, j0, j1, j2, j3, r0, r1, r2, r3, s0, s1, s2, s3, w0;\n\t"
+        "ld.global.nc.v4.u32 {m0, m1, m2, m3}, [%7];\n\t"
+        "add.u32        T0, %5, m0;   add.u32 T1, %5, m1;   add.u32 T2, %5, m2;   add.u32 T3, %5, m3;\n\t"
+        "shl.b32        a0, T0, 20;   shr.u32 b0, T0, 7;    lop3.b32 a0, %6, a0, b0, 0x96;\n\t"
+        "shl.b32        a1, T1, 20;   shr.u32 b1, T1, 7;    lop3.b32 a1, %6, a1, b1, 0x96;\n\t"
+        "shl.b32        a2, T2, 20;   shr.u32 b2, T2, 7;    lop3.b32 a2, %6, a2, b2, 0x96;\n\t"
+        "shl.b32        a3, T3, 20;   shr.u32 b3, T3, 7;    lop3.b32 a3, %6, a3, b3, 0x96;\n\t"
+        "mul.lo.u32     h0, a0, 0x4cc447ac; mul.lo.u32 h1, a1, 0x4cc447ac;\n\t"
+        "mul.lo.u32     h2, a2, 0x4cc447ac; mul.lo.u32 h3, a3, 0x4cc447ac;\n\t"
+        "and.b32        i0, h0, 16380; shr.u32 j0, h0, 12;  and.b32 j0, j0, 16380;\n\t"
+        "and.b32        i1, h1, 16380; shr.u32 j1, h1, 12;  and.b32 j1, j1, 16380;\n\t"
+        "and.b32        i2, h2, 16380; shr.u32 j2, h2, 12;  and.b32 j2, j2, 16380;\n\t"
+        "and.b32        i3, h3, 16380; shr.u32 j3, h3, 12;  and.b32 j3, j3, 16380;\n\t"
+        "ld.shared.u32  r0, [i0+65536]; ld.shared.u32 s0, [j0+81920];\n\t"
+        "ld.shared.u32  r1, [i1+65536]; ld.shared.u32 s1, [j1+81920];\n\t"
+        "ld.shared.u32  r2, [i2+65536]; ld.shared.u32 s2, [j2+81920];\n\t"
+        "ld.shared.u32  r3, [i3+65536]; ld.shared.u32 s3, [j3+81920];\n\t"
+        "lop3.b32       %0, %8, r0, s0, 0x96;\n\t"
+        "lop3.b32       %1, %8, r1, s1, 0x96;\n\t"
+        "lop3.b32       %2, %8, r2, s2, 0x96;\n\t"
+        "lop3.b32       %3, %8, r3, s3, 0x96;\n\t"
+        "shr.u32        i0, %0, 16;\n\t"
+        "shr.u32        i1, %1, 16;\n\t"
+        "shr.u32        i2, %2, 16;\n\t"
+        "shr.u32        i3, %3, 16;\n\t"
+        "ld.shared.u32  r0, [i0];\n\t"
+        "ld.shared.u32  r1, [i1];\n\t"
+        "ld.shared.u32  r2, [i2];\n\t"
+        "ld.shared.u32  r3, [i3];\n\t"
+        "shf.l.wrap.b32 r3, 0, r3, %3; shr.u32 w0, r3, 31;\n\t"
+        "shf.l.wrap.b32 r2, 0, r2, %2; shf.l.clamp.b32 w0, r2, w0, 1;\n\t"
+        "shf.l.wrap.b32 r1, 0, r1, %1; shf.l.clamp.b32 w0, r1, w0, 1;\n\t"
+        "shf.l.wrap.b32 r0, 0, r0, %0; shf.l.clamp.b32 %4, r0, w0, 1;\n\t"
+        "}"
+        : "=&r"(pk0), "=&r"(pk1), "=&r"(pk2), "=&r"(pk3), "=r"(mask4)
+        : "r"(B0_20), "r"(c0), "l"(lp), "r"(bias)
+    );
+}
+
+D void ptx_probe14_lr_x4_nom(u B0_20, u c0, const u* lp, u act4, u bias,
+                             u& pk0, u& pk1, u& pk2, u& pk3, u& mask4) {
+    asm(
+        "{\n\t"
+        ".reg .u32 m0, m1, m2, m3, T0, T1, T2, T3, a0, a1, a2, a3, b0, b1, b2, b3, h0, h1, h2, h3;\n\t"
+        ".reg .u32 i0, i1, i2, i3, j0, j1, j2, j3, r0, r1, r2, r3, s0, s1, s2, s3, w0;\n\t"
+        "ld.global.nc.v4.u32 {m0, m1, m2, m3}, [%7];\n\t"
+        "add.u32        T0, %5, m0;   add.u32 T1, %5, m1;   add.u32 T2, %5, m2;   add.u32 T3, %5, m3;\n\t"
+        "shl.b32        a0, T0, 20;   shr.u32 b0, T0, 7;    lop3.b32 a0, %6, a0, b0, 0x96;\n\t"
+        "shl.b32        a1, T1, 20;   shr.u32 b1, T1, 7;    lop3.b32 a1, %6, a1, b1, 0x96;\n\t"
+        "shl.b32        a2, T2, 20;   shr.u32 b2, T2, 7;    lop3.b32 a2, %6, a2, b2, 0x96;\n\t"
+        "shl.b32        a3, T3, 20;   shr.u32 b3, T3, 7;    lop3.b32 a3, %6, a3, b3, 0x96;\n\t"
+        "mul.lo.u32     h0, a0, 0x4cc447ac; mul.lo.u32 h1, a1, 0x4cc447ac;\n\t"
+        "mul.lo.u32     h2, a2, 0x4cc447ac; mul.lo.u32 h3, a3, 0x4cc447ac;\n\t"
+        "and.b32        i0, h0, 16380; shr.u32 j0, h0, 12;  and.b32 j0, j0, 16380;\n\t"
+        "and.b32        i1, h1, 16380; shr.u32 j1, h1, 12;  and.b32 j1, j1, 16380;\n\t"
+        "and.b32        i2, h2, 16380; shr.u32 j2, h2, 12;  and.b32 j2, j2, 16380;\n\t"
+        "and.b32        i3, h3, 16380; shr.u32 j3, h3, 12;  and.b32 j3, j3, 16380;\n\t"
+        "ld.shared.u32  r0, [i0+65536]; ld.shared.u32 s0, [j0+81920];\n\t"
+        "ld.shared.u32  r1, [i1+65536]; ld.shared.u32 s1, [j1+81920];\n\t"
+        "ld.shared.u32  r2, [i2+65536]; ld.shared.u32 s2, [j2+81920];\n\t"
+        "ld.shared.u32  r3, [i3+65536]; ld.shared.u32 s3, [j3+81920];\n\t"
+        "lop3.b32       %0, %9, r0, s0, 0x96;\n\t"
+        "lop3.b32       %1, %9, r1, s1, 0x96;\n\t"
+        "lop3.b32       %2, %9, r2, s2, 0x96;\n\t"
+        "lop3.b32       %3, %9, r3, s3, 0x96;\n\t"
+        "shr.u32        i0, %0, 16;\n\t"
+        "shr.u32        i1, %1, 16;\n\t"
+        "shr.u32        i2, %2, 16;\n\t"
+        "shr.u32        i3, %3, 16;\n\t"
+        "ld.shared.u32  r0, [i0];\n\t"
+        "ld.shared.u32  r1, [i1];\n\t"
+        "ld.shared.u32  r2, [i2];\n\t"
+        "ld.shared.u32  r3, [i3];\n\t"
+        "shf.l.wrap.b32 r3, 0, r3, %3; shr.u32 w0, r3, 31;\n\t"
+        "shf.l.wrap.b32 r2, 0, r2, %2; shf.l.clamp.b32 w0, r2, w0, 1;\n\t"
+        "shf.l.wrap.b32 r1, 0, r1, %1; shf.l.clamp.b32 w0, r1, w0, 1;\n\t"
+        "shf.l.wrap.b32 r0, 0, r0, %0; shf.l.clamp.b32 w0, r0, w0, 1;\n\t"
+        "and.b32        %4, w0, %8;\n\t"
+        "}"
+        : "=&r"(pk0), "=&r"(pk1), "=&r"(pk2), "=&r"(pk3), "=r"(mask4)
+        : "r"(B0_20), "r"(c0), "l"(lp), "r"(act4), "r"(bias)
+    );
+}
+
+D void ptx_probe14_lr_x2(u B0_20, u c0, const u* lp, u act2, u bias,
+                         u& m0, u& m1, u& pk0, u& pk1, u& mask2) {
+    asm(
+        "{\n\t"
+        ".reg .u32 T0, T1, a0, a1, b0, b1, h0, h1, i0, i1, j0, j1, r0, r1, s0, s1, w0;\n\t"
+        "ld.global.nc.v2.u32 {%0, %1}, [%7];\n\t"
+        "add.u32        T0, %5, %0;   add.u32 T1, %5, %1;\n\t"
+        "shl.b32        a0, T0, 20;   shr.u32 b0, T0, 7;    lop3.b32 a0, %6, a0, b0, 0x96;\n\t"
+        "shl.b32        a1, T1, 20;   shr.u32 b1, T1, 7;    lop3.b32 a1, %6, a1, b1, 0x96;\n\t"
+        "mul.lo.u32     h0, a0, 0x4cc447ac; mul.lo.u32 h1, a1, 0x4cc447ac;\n\t"
+        "and.b32        i0, h0, 16380; shr.u32 j0, h0, 12;  and.b32 j0, j0, 16380;\n\t"
+        "and.b32        i1, h1, 16380; shr.u32 j1, h1, 12;  and.b32 j1, j1, 16380;\n\t"
+        "ld.shared.u32  r0, [i0+65536]; ld.shared.u32 s0, [j0+81920];\n\t"
+        "ld.shared.u32  r1, [i1+65536]; ld.shared.u32 s1, [j1+81920];\n\t"
+        "lop3.b32       %2, %9, r0, s0, 0x96;\n\t"
+        "lop3.b32       %3, %9, r1, s1, 0x96;\n\t"
+        "shr.u32        i0, %2, 16;\n\t"
+        "shr.u32        i1, %3, 16;\n\t"
+        "ld.shared.u32  r0, [i0];\n\t"
+        "ld.shared.u32  r1, [i1];\n\t"
+        "shf.l.wrap.b32 r1, 0, r1, %3; shr.u32 w0, r1, 31;\n\t"
+        "shf.l.wrap.b32 r0, 0, r0, %2; shf.l.clamp.b32 w0, r0, w0, 1;\n\t"
+        "and.b32        %4, w0, %8;\n\t"
+        "}"
+        : "=&r"(m0), "=&r"(m1), "=&r"(pk0), "=&r"(pk1), "=r"(mask2)
+        : "r"(B0_20), "r"(c0), "l"(lp), "r"(act2), "r"(bias)
+    );
+}
+
+D void flush_hits14(u n, u tid, const u* __restrict__ q_ptr,
+                    const u* __restrict__ values_l_M1,
+                    const u* __restrict__ heads, const u* __restrict__ next,
+                    U* cands, u* ncands) {
+    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+    constexpr u M1_lo = (u)M1, M1_hi = (u)(M1 >> 32), M2_lo = (u)M2, I1_lo = (u)I1;
+    u lane = tid & 31u;
+    if (lane < n) {
+        u sh_mb = SH_MB + (tid >> 5) * 64u;
+        u pk, r_B0_20, r_c0, l_idx;
+        asm volatile("ld.global.lu.v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(pk), "=r"(r_B0_20), "=r"(r_c0), "=r"(l_idx) : "l"(q_ptr + lane * 4u) : "memory");
+        u bs    = (pk >> 13) & 3u;
+        u key   = ((pk & 31u) ^ 31u) | ((pk >> 16) << 3);
+        u item  = heads[key];
+        u drb   = ld_sh_u32(sh_mb + bs * 16u + 8u);
+        u delta = drb & L14;
+        u w0    = item & 0x7FFFu;
+        u wd0   = w0 - delta;
+        if (wd0 <= L14 || (item & 0x80000000u)) {
+            u w19     = (pk >> 5) & 0xFFu;
+            u refl    = 0u - ((drb >> 14) & 1u);
+            u b_mid14 = drb >> 15;
+
+            u midM1 = values_l_M1[l_idx];
+            u T = r_B0_20 + midM1;
+            u c23 = (r_c0 ^ (T << 20) ^ (T >> 7)) & 0x7FFFFFu;
+            u t_sh3 = T >> 3;
+            u t_hi2 = T >> 30;
+            u mid_rec = (midM1 * I1_lo) & 1023u;
+            u carry_T = (T < r_B0_20) ? 1u : 0u;
+            u mid_hi7 = (umulhi(mid_rec, M1_lo) + mid_rec * M1_hi) & 127u;
+            u be50_58 = t_hi2 | ((((r_c0 >> 25) + carry_T + mid_hi7) & 127u) << 2);
+
+            while (1) {
+                u w = item & 0x7FFFu;
+                u wd = w - delta;
+                if (wd <= L14) {
+                    u vb = (wd ^ refl) ^ b_mid14;
+                    u bp50_58 = (be50_58 + vb) & 511u;
+                    u dc32 = c23 | (((t_sh3 ^ bp50_58) & 511u) << 23);
+                    u dh32 = M2_lo * dc32;
+                    u tag8 = (w19 ^ ld_sh_u8(SH_R2 + (dh32 >> 23))) & 0xFFu;
+                    if (tag8 == ((item >> 15) & 0xFFu)) {
+                        u b_lo = ld_sh_u32(sh_mb + bs * 16u);
+                        u b_hi = ld_sh_u32(sh_mb + bs * 16u + 4u);
+                        U b = (U)b_lo | ((U)b_hi << 32);
+                        u cur_nc;
+                        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(cur_nc) : "l"(ncands));
+                        if (cur_nc <= MAX_CANDS) {
+                            u pos = atomic_add_g(ncands, 1u);
+                            if (pos < MAX_CANDS) cands[pos] = b | ((U)vb << 50);
                         }
                     }
                 }
-            }
-        };
-
-        uint32_t q_len = 0u;
-        auto push_one = [&](uint32_t mask, uint32_t ptag, uint32_t e_idx) {
-            if (mask) {
-                uint32_t cnt = popc_u32(mask);
-                if ((mask >> lane) & 1u) {
-                    uint32_t raw_tag16 = ((ptag >> 13) | ptag) & 0xFFFFu;
-                    s_wq[q_len + popc_u32(mask & lane_mask_lt)] = (raw_tag16 << 15) | (e_idx << 5) | lane;
-                }
-                q_len += cnt;
-                if (q_len >= 32u) {
-                    drain(32u);
-                    q_len -= 32u;
-                    if (lane < q_len) s_wq[lane] = s_wq[lane + 32u];
-                }
-            }
-        };
-
-        for (uint32_t carry = 0; carry < 4u; ++carry) {
-            if (grp[carry * 2] == grp[carry * 2 + 2]) continue;
-            uint64_t gap = K_MIX1 * gap_term_12(x0, carry);
-            uint32_t gap_lo = (uint32_t)gap, gap_hi = (uint32_t)(gap >> 32);
-            asm volatile("mov.b32 %0, %0; mov.b32 %1, %1;" : "+r"(gap_lo), "+r"(gap_hi));
-
-            for (uint32_t c64N = 0; c64N < 2u; ++c64N) {
-                int eb = (int)(coff_base + grp[carry * 2 + c64N]);
-                int ee = (int)(coff_base + grp[carry * 2 + c64N + 1]);
-                if (eb == ee) continue;
-                uint32_t base = (G_HI0 ^ c64N) ? (base0 ^ col_dr_p) : base0;
-                int e = eb;
-                for (; e + 3 < ee; e += 4) {
-                    uint32_t d0 = ptx_d4(gap_lo, gap_hi, c_class_off[e]);
-                    uint32_t d1 = ptx_d4(gap_lo, gap_hi, c_class_off[e + 1]);
-                    uint32_t d2 = ptx_d4(gap_lo, gap_hi, c_class_off[e + 2]);
-                    uint32_t d3 = ptx_d4(gap_lo, gap_hi, c_class_off[e + 3]);
-                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(s_rlut0_bytes + (d0 & 0x1FFCu));
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_rlut1_bytes + ((d0 >> 11) & 0xFFCu));
-                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(s_rlut0_bytes + (d1 & 0x1FFCu));
-                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_rlut1_bytes + ((d1 >> 11) & 0xFFCu));
-                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(s_rlut0_bytes + (d2 & 0x1FFCu));
-                    uint32_t b2 = *reinterpret_cast<const uint32_t*>(s_rlut1_bytes + ((d2 >> 11) & 0xFFCu));
-                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(s_rlut0_bytes + (d3 & 0x1FFCu));
-                    uint32_t b3 = *reinterpret_cast<const uint32_t*>(s_rlut1_bytes + ((d3 >> 11) & 0xFFCu));
-                    uint32_t s0, s1, s2, s3;
-                    ptx_shfl4(r_lut5, d0 >> 23, d1 >> 23, d2 >> 23, d3 >> 23, s0, s1, s2, s3);
-                    uint32_t pt0 = ptx_xor4(base, a0, b0, s0);
-                    uint32_t pt1 = ptx_xor4(base, a1, b1, s1);
-                    uint32_t pt2 = ptx_xor4(base, a2, b2, s2);
-                    uint32_t pt3 = ptx_xor4(base, a3, b3, s3);
-                    uint32_t w0 = *reinterpret_cast<const uint32_t*>(s_bitset_bytes + (pt0 >> 16));
-                    uint32_t w1 = *reinterpret_cast<const uint32_t*>(s_bitset_bytes + (pt1 >> 16));
-                    uint32_t w2 = *reinterpret_cast<const uint32_t*>(s_bitset_bytes + (pt2 >> 16));
-                    uint32_t w3 = *reinterpret_cast<const uint32_t*>(s_bitset_bytes + (pt3 >> 16));
-                    uint32_t m0, m1, m2, m3;
-                    ptx_ballot4(w0, pt0, w1, pt1, w2, pt2, w3, pt3, m0, m1, m2, m3);
-                    uint32_t e_rel = POOLED ? ((uint32_t)e - coff_base) : (uint32_t)e;
-                    push_one(m0 & active_mask, pt0, e_rel);
-                    push_one(m1 & active_mask, pt1, e_rel + 1u);
-                    push_one(m2 & active_mask, pt2, e_rel + 2u);
-                    push_one(m3 & active_mask, pt3, e_rel + 3u);
-                }
-                for (; e < ee; ++e) {
-                    uint32_t d0 = ptx_d4(gap_lo, gap_hi, c_class_off[e]);
-                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(s_rlut0_bytes + (d0 & 0x1FFCu));
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_rlut1_bytes + ((d0 >> 11) & 0xFFCu));
-                    uint32_t s0 = shfl_idx_u32(r_lut5, d0 >> 23);
-                    uint32_t pt0 = ptx_xor4(base, a0, b0, s0);
-                    uint32_t w0 = *reinterpret_cast<const uint32_t*>(s_bitset_bytes + (pt0 >> 16));
-                    uint32_t m0 = ptx_ballot1(w0, pt0) & active_mask;
-                    if (m0) push_one(m0, pt0, POOLED ? ((uint32_t)e - coff_base) : (uint32_t)e);
-                }
+                if (!(item & 0x80000000u)) break;
+                item = next[w];
             }
         }
-        if (q_len > 0u) drain(q_len);
     }
-
-    SYNCTHREADS();
-    if (tid == 0) {
-        membar_gl();
-        atomic_exch_global(&g_l2_locks[s_slot], 0u);
-    }
+    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
 }
 
-#define DEF_PROBE(name, NITEMS, VSHIFT, POOLED) \
-KERNEL LB(512, 2) void name( \
-    uint32_t num_ab, uint32_t lin_batch_start, const LUTData18* lut, \
-    const uint32_t* fine_offsets, const uint32_t* fine_counts, const uint64_t* fine_jobs, \
-    const uint16_t* g_keys16, uint32_t* g_l2_pool32, uint32_t* g_l2_locks, \
-    uint64_t* out_cands, uint32_t* out_cand_counts, uint32_t shard_cap \
-) { \
-    probe_b18_impl<NITEMS, VSHIFT, POOLED>(num_ab, lin_batch_start, lut, fine_offsets, fine_counts, fine_jobs, \
-                                           g_keys16, g_l2_pool32, g_l2_locks, out_cands, out_cand_counts, shard_cap); \
-}
+K LAUNCH_1024
+void probe_wave(const Lookups* __restrict__ tab, const Base* __restrict__ bases, const Job* __restrict__ jobs,
+                const RangeL* __restrict__ ranges_l, const RangeR* __restrict__ ranges_r,
+                const u* __restrict__ values_l_M1, const uint16_t* __restrict__ values_r,
+                const u* __restrict__ all_heads, const u* __restrict__ all_next, const u* __restrict__ all_filters,
+                u* __restrict__ slot_m, U* cands, u* ncands, u* d_q, u wave_start, u wn, u B) {
+    u slot = BID % wn;
+    u tid = TID;
+    const u* g_flt = all_filters + (U)slot * (HEADS / 32u);
+    for (u i = tid; i < (HEADS / 32u); i += PROBE_THR) st_sh_u32(SH_FLT + i * 4u, g_flt[i]);
+    for (u i = tid; i < 4096u; i += PROBE_THR) {
+        st_sh_u32(SH_R0 + i * 4u, tab->R0[i]);
+        st_sh_u32(SH_R1 + i * 4u, tab->R1[i]);
+    }
+    if (tid < 512u) st_sh_u8(SH_R2 + tid, tab->R2[tid]);
+    SYNC();
 
-DEF_PROBE(probe_b18_s8_1, 4608,  9, false)
-DEF_PROBE(probe_b18_s4_1, 5120, 10, false)
-DEF_PROBE(probe_b18_s2_1, 6144, 11, false)
-DEF_PROBE(probe_b18_s1_1, 8192, 12, false)
-DEF_PROBE(probe_b18_s8_m, 4608,  9, true)
-DEF_PROBE(probe_b18_s4_m, 5120, 10, true)
-DEF_PROBE(probe_b18_s2_m, 6144, 11, true)
-DEF_PROBE(probe_b18_s1_m, 8192, 12, true)
+    u* q_ptr = d_q + ((U)BID * 32u + (tid >> 5)) * 128u;
+    const u* heads = all_heads + (U)slot * HEADS;
+    const u* next  = all_next  + (U)slot * MAX_WIDTH;
+    u lt = lanemask_lt();
+    u qst = 3u; // bits 0..1: cur_bs, bits 4..7: b_used, bits 8..15: q_cnt
 
-// ==================== STAGE 4: OVERFLOW FALLBACK & SHARDED CANDIDATE VERIFICATION ====================
-KERNEL void verify_overflow_blocks(
-    const uint64_t* __restrict__ ovf_jobs,
-    uint32_t ovf_count,
-    const uint64_t* __restrict__ g_rows_128,
-    uint64_t target_full,
-    uint64_t* __restrict__ out_seeds,
-    uint32_t* __restrict__ out_count
-) {
-    uint32_t bi = BID_X();
-    if (bi >= ovf_count) return;
-    uint64_t st = ovf_jobs[bi];
-    uint32_t ab_slot = (uint32_t)((st >> 36) & 3ULL);
-    uint64_t x0 = c_ab_x0[ab_slot] | ((st & 0x3FFFFULL) << 4) | (((st >> 18) & 0x3FFFFULL) << 34);
-    for (uint32_t j = TID_X(); j < 4096u; j += BDIM_X()) {
-        uint64_t x = x0 ^ delta_12(j);
-        uint64_t lo_out = splitMix64(x);
-        uint64_t hi_out = splitMix64(x + K_GOLDEN);
-        uint64_t acc = 0;
-        for (int b = 0; b < 64; ++b) {
-            if ((lo_out >> b) & 1ULL) acc ^= g_rows_128[63 - b];
-            if ((hi_out >> b) & 1ULL) acc ^= g_rows_128[127 - b];
+    while (1) {
+        u m = 0;
+        if ((tid & 31u) == 0u) m = atomic_add_g(slot_m + slot, 1u);
+        m = shfl_idx(m, 0);
+        if (m >= jobs[wave_start + slot].end * 64u) break;
+
+        u q_cnt = qst >> 8, b_used = (qst >> 4) & 15u, cur_bs = qst & 3u;
+        if (q_cnt == 0u) b_used = 0u;
+        if (b_used == 4u) {
+            flush_hits14(q_cnt, tid, q_ptr, values_l_M1, heads, next, cands, ncands);
+            q_cnt = 0u; b_used = 0u;
         }
-        if (acc == target_full) {
-            uint32_t pos = atomic_add_global(out_count, 1u);
-            if (pos < 4096u) out_seeds[pos] = x ^ K_SILVER;
+        cur_bs = (cur_bs + 1u) & 3u;
+        b_used++;
+        qst = (q_cnt << 8) | (b_used << 4) | cur_bs;
+
+        Base base = bases[m >> 6];
+        U b = base_b8(base, m & 63u);
+        U A = (b * I1) & L50;
+        u Q = (u)(A >> 34), P = ((u)(A >> 4) ^ Q) & L16;
+        u P0 = P + ((u)(G >> 4) & L16), Q0 = Q + ((u)(G >> 34) & L16);
+        u fp = carry_type16(P0), fq = carry_type16(Q0);
+        u al = (u)(A >> 20) & 1023u, ah = (u)(A >> 30) & 15u, az = (u)A & 15u;
+        u top16 = ((ah * 16u + az) * 3u + fp) * 3u + fq;
+        u bias = (base.bias ^ ((m & 1u) ? tab->flip : 0u)) | (cur_bs << 13);
+        u refl_bit = base.shift >> 16, delta = base.shift & L14, b_mid14 = (u)(b >> 23) & L14;
+        u parity23 = ((B ^ refl_bit) & 1u);
+        U off = ((G >> 50) * M1 - ((A * M1) >> 50)) << 50;
+
+        if ((tid & 31u) == 0u) {
+            u sh_mb = SH_MB + (tid >> 5) * 64u;
+            st_sh_u32(sh_mb + cur_bs * 16u, (u)b);
+            st_sh_u32(sh_mb + cur_bs * 16u + 4u, (u)(b >> 32));
+            st_sh_u32(sh_mb + cur_bs * 16u + 8u, delta | (refl_bit << 14) | (b_mid14 << 15));
+            st_sh_u32(sh_mb + cur_bs * 16u + 12u, (P0 & L16) | ((Q0 & L16) << 16));
+        }
+        asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+
+        u meta = fp | (fq << 2) | (al << 4) | (parity23 << 14) | (top16 << 15);
+        u off_hi14 = (u)(off >> 50);
+
+        u first_pq = ((fp == 1u) ? 2u : 0u) | ((fq == 1u) ? 1u : 0u);
+        u last_pq  = ((fp != 0u) ? 2u : 0u) | ((fq != 0u) ? 1u : 0u);
+
+        for (u pq = first_pq; pq <= last_pq; pq++) {
+            u fp_ = meta & 3u, fq_ = (meta >> 2) & 3u;
+            if ((fp_ != 2u && fp_ != (pq >> 1)) || (fq_ != 2u && fq_ != (pq & 1u))) continue;
+            for (u z = pq * 4u; z < pq * 4u + 4u; z++) {
+                RangeL rl = ranges_l[((meta >> 4) & 1023u) * 16u + z];
+                RangeR rr = ranges_r[((meta >> 15) << 4) + z];
+                u lc = rl.count, rc = rr.count;
+                if (!lc || !rc) continue;
+                u lane = tid & 31u;
+                u rB = 0u, rC = 0u;
+                if (lane < rc) {
+                    u pq0 = ld_sh_u32(SH_MB + (tid >> 5) * 64u + (qst & 3u) * 16u + 12u);
+                    u t = values_r[rr.start + lane];
+                    u Pp = ((pq0 & L16) + (t >> 9)) & L16;
+                    u Qp = ((pq0 >> 16) + ((t >> 8) & 1u)) & L16;
+                    U e0 = U(t & 15u) | (U(Pp ^ Qp) << 4) | (U((t >> 4) & 15u) << 30) | (U(Qp) << 34);
+                    U add = ((U)off_hi14 + ((U)(pq & 1u) * M1)) << 50;
+                    U B0 = e0 * M1 + add;
+                    rB = (u)(B0 >> 20);
+                    rC = ((u)B0 & 0xFFFFFu) | (((meta >> 14) & 1u) << 23) | (((u)(B0 >> 52) & 127u) << 25);
+                }
+                u is8 = (rc <= 8u) ? 1u : 0u;
+                u my_row = is8 ? (lane & 7u) : (lane & 15u);
+                u col_off = is8 ? (lane >> 3) : (lane >> 4);
+                u B0_20 = shfl_idx(rB, my_row), c0 = shfl_idx(rC, my_row);
+                u row_ok = (my_row < rc) ? 15u : 0u;
+                u step = is8 ? 4u : 2u;
+
+                u stride4 = step * 4u;
+                u stride8 = step * 8u;
+                u l_idx8  = rl.start + col_off * 8u;
+                u col = 0u;
+                // Hot interior x8 loop: ZERO LDG in ballot append (stores 32-bit l_idx8 + p!)
+                for (; col + stride8 <= lc; col += stride8, l_idx8 += stride8) {
+                    const u* lp8 = values_l_M1 + l_idx8;
+                    u pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, ma, mb;
+                    ptx_probe14_lr_x4_nom_raw(B0_20, c0, lp8,      bias, pk0, pk1, pk2, pk3, ma);
+                    ptx_probe14_lr_x4_nom_raw(B0_20, c0, lp8 + 4u, bias, pk4, pk5, pk6, pk7, mb);
+                    u mask8 = (my_row < rc) ? (ma | (mb << 4)) : 0u;
+                    while (u any_m = ballot_sync(mask8)) {
+                        u k = popc32(any_m);
+                        u qc = qst >> 8;
+                        if (qc + k > 32u) {
+                            flush_hits14(qc, tid, q_ptr, values_l_M1, heads, next, cands, ncands);
+                            qst = (1u << 4) | (qst & 3u);
+                            qc = 0u;
+                        }
+                        if (mask8) {
+                            u pos = qc + popc32(any_m & lt);
+                            u p = bfind32(mask8);
+                            mask8 ^= (1u << p);
+                            u pk_lo = (p & 2u) ? ((p & 1u) ? pk3 : pk2) : ((p & 1u) ? pk1 : pk0);
+                            u pk_hi = (p & 2u) ? ((p & 1u) ? pk7 : pk6) : ((p & 1u) ? pk5 : pk4);
+                            u pk_s  = (p & 4u) ? pk_hi : pk_lo;
+                            asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                                :: "l"(q_ptr + pos * 4u), "r"(pk_s), "r"(B0_20), "r"(c0), "r"(l_idx8 + p) : "memory");
+                        }
+                        qst += (k << 8);
+                    }
+                }
+                if (col + stride4 <= lc) {
+                    u l_idx4 = rl.start + col + col_off * 4u;
+                    u pk0, pk1, pk2, pk3, mask4;
+                    ptx_probe14_lr_x4_nom(B0_20, c0, values_l_M1 + l_idx4, row_ok, bias, pk0, pk1, pk2, pk3, mask4);
+                    col += stride4;
+                    while (u any_m = ballot_sync(mask4)) {
+                        u k = popc32(any_m);
+                        u qc = qst >> 8;
+                        if (qc + k > 32u) {
+                            flush_hits14(qc, tid, q_ptr, values_l_M1, heads, next, cands, ncands);
+                            qst = (1u << 4) | (qst & 3u);
+                            qc = 0u;
+                        }
+                        if (mask4) {
+                            u pos = qc + popc32(any_m & lt);
+                            u p = bfind32(mask4);
+                            mask4 ^= (1u << p);
+                            u pk_s = (p == 0u) ? pk0 : (p == 1u) ? pk1 : (p == 2u) ? pk2 : pk3;
+                            asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                                :: "l"(q_ptr + pos * 4u), "r"(pk_s), "r"(B0_20), "r"(c0), "r"(l_idx4 + p) : "memory");
+                        }
+                        qst += (k << 8);
+                    }
+                }
+                if (col < lc) {
+                    u pk0 = 0u, pk1 = 0u, pk2 = 0u, pk3 = 0u, mask4 = 0u, l_idxt = rl.start;
+                    if (col + step * 2u < lc) {
+                        u c0_i = col + col_off * 4u;
+                        u rem_n = (lc > c0_i) ? (lc - c0_i) : 0u;
+                        u act4 = row_ok & (0xF7310u >> (((rem_n < 4u) ? rem_n : 4u) << 2));
+                        if (rem_n) l_idxt = rl.start + c0_i;
+                        ptx_probe14_lr_x4_nom(B0_20, c0, values_l_M1 + l_idxt, act4, bias,
+                                              pk0, pk1, pk2, pk3, mask4);
+                    } else {
+                        u c0_i = col + col_off * 2u;
+                        u rem_n = (lc > c0_i) ? (lc - c0_i) : 0u;
+                        u act2 = (row_ok & 3u) & ((rem_n >= 2u) ? 3u : rem_n);
+                        if (rem_n) l_idxt = rl.start + c0_i;
+                        u tm0, tm1;
+                        ptx_probe14_lr_x2(B0_20, c0, values_l_M1 + l_idxt, act2, bias,
+                                          tm0, tm1, pk0, pk1, mask4);
+                    }
+                    while (u any_m = ballot_sync(mask4)) {
+                        u k = popc32(any_m);
+                        u qc = qst >> 8;
+                        if (qc + k > 32u) {
+                            flush_hits14(qc, tid, q_ptr, values_l_M1, heads, next, cands, ncands);
+                            qst = (1u << 4) | (qst & 3u);
+                            qc = 0u;
+                        }
+                        if (mask4) {
+                            u pos = qc + popc32(any_m & lt);
+                            u p = bfind32(mask4);
+                            mask4 ^= (1u << p);
+                            u pk_s = (p == 0u) ? pk0 : (p == 1u) ? pk1 : (p == 2u) ? pk2 : pk3;
+                            asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                                :: "l"(q_ptr + pos * 4u), "r"(pk_s), "r"(B0_20), "r"(c0), "r"(l_idxt + p) : "memory");
+                        }
+                        qst += (k << 8);
+                    }
+                }
+            }
         }
     }
-}
-
-KERNEL void verify_candidates_sharded(
-    const uint64_t* __restrict__ cands,
-    const uint32_t* __restrict__ cand_counts,
-    uint32_t shard_cap,
-    const uint64_t* __restrict__ g_rows_128,
-    uint64_t target_full,
-    uint64_t* __restrict__ out_seeds,
-    uint32_t* __restrict__ out_count
-) {
-    uint32_t shard = BID_X() & 63u;
-    uint32_t n = cand_counts[shard];
-    if (n > shard_cap) n = shard_cap;
-    uint32_t stride = GDIM_X() >> 6;
-    if (stride == 0u) stride = 1u;
-    uint32_t local_bid = BID_X() >> 6;
-    for (uint32_t i = local_bid * BDIM_X() + TID_X(); i < n; i += stride * BDIM_X()) {
-        uint64_t x = cands[(uint64_t)shard * shard_cap + i];
-        uint64_t lo_out = splitMix64(x);
-        uint64_t hi_out = splitMix64(x + K_GOLDEN);
-        uint64_t acc = 0;
-        for (int b = 0; b < 64; ++b) {
-            if ((lo_out >> b) & 1ULL) acc ^= g_rows_128[63 - b];
-            if ((hi_out >> b) & 1ULL) acc ^= g_rows_128[127 - b];
-        }
-        if (acc == target_full) {
-            uint32_t pos = atomic_add_global(out_count, 1u);
-            if (pos < 4096u) out_seeds[pos] = x ^ K_SILVER;
-        }
+    if ((qst >> 8) > 0u) {
+        flush_hits14(qst >> 8, tid, q_ptr, values_l_M1, heads, next, cands, ncands);
     }
 }

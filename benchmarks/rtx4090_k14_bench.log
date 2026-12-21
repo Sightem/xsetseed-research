@@ -1,0 +1,85 @@
+=== GPU & Environment ===
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA GeForce RTX 4090, 610.57.04, 300.00 W, 3105 MHz, 24564 MiB
+Cuda compilation tools, release 13.3, V13.3.73
+Build cuda_13.3.r13.3/compiler.38244171_0
+
+=== Warmup (8 chunks = 35.18T seeds) ===
+GPU[0]: NVIDIA GeForce RTX 4090 (128 SMs, 72 MB L2)
+RANGE(8 chunks = 35.18T seeds, slots=6): wall=5.505s (6390.9 GSPS) gpu=5.462s (6441.2 GSPS) sols=0
+
+=== MAIN UNBIASED 256-CHUNK BENCHMARK (1,125.90T = 1.126 QUADRILLION SEEDS, clang++ PTX, all B in 0..255!) ===
+GPU[0]: NVIDIA GeForce RTX 4090 (128 SMs, 72 MB L2)
+RANGE(256 chunks = 1125.90T seeds, slots=6): wall=191.643s (5875.0 GSPS) gpu=190.280s (5917.1 GSPS) sols=1
+0xfc820f0e591b50e7
+
+=== nvcc 13.3 PTX Comparison (32 chunks = 140.74T seeds, hot) ===
+GPU[0]: NVIDIA GeForce RTX 4090 (128 SMs, 72 MB L2)
+RANGE(32 chunks = 140.74T seeds, slots=6): wall=23.995s (5865.3 GSPS) gpu=23.822s (5907.8 GSPS) sols=0
+
+=== Immediate Hot-Equilibrium PACK-16 Weyl Baseline (5.15T seeds) ===
+GPU[0]: NVIDIA GeForce RTX 4090 (128 SMs, 72 MB L2)
+PACK-16 it= 0: 389.09 GSPS (441.5 ms)
+PACK-16 it= 4: 359.98 GSPS (477.2 ms)
+PACK-16 it= 9: 369.19 GSPS (465.3 ms)
+PACK-16 it=14: 368.25 GSPS (466.5 ms)
+PACK-16 it=19: 367.71 GSPS (467.2 ms)
+PACK-16 it=24: 367.35 GSPS (467.7 ms)
+PACK-16 it=29: 367.14 GSPS (467.9 ms)
+
+=== GPU Telemetry during 256-chunk Solver Run (dmon, 2s interval, sample) ===
+# gpu    pwr  gtemp  mtemp   mclk   pclk 
+# Idx      W      C      C    MHz    MHz 
+    0    299     55      -  10251   2220 
+    0    303     56      -  10251   2220 
+    0    300     57      -  10251   2190 
+    0    300     57      -  10251   2250 
+    0    300     58      -  10251   2385 
+    0    300     58      -  10251   2250 
+    0    300     59      -  10251   2160 
+    0    300     59      -  10251   2175 
+    0    299     60      -  10251   2055 
+    0    299     60      -  10251   2085 
+    0    296     60      -  10251   2115 
+    0    297     59      -  10251   2340 
+    0    300     60      -  10251   2040 
+    0    301     61      -  10251   1905 
+    0    297     61      -  10251   2100 
+    0    298     61      -  10251   2160 
+    0    300     60      -  10251   2295 
+    0    300     61      -  10251   2040 
+...
+    0    298     63      -  10251   2280 
+    0    301     63      -  10251   2025 
+    0    296     61      -  10251   2385 
+    0    297     64      -  10251   2040 
+    0    296     63      -  10251   2130 
+# gpu    pwr  gtemp  mtemp   mclk   pclk 
+# Idx      W      C      C    MHz    MHz 
+    0    299     63      -  10251   2115 
+    0    299     63      -  10251   2085 
+    0    299     63      -  10251   1995 
+    0    299     63      -  10251   2190 
+    0    299     63      -  10251   2115 
+    0    299     63      -  10251   2175 
+    0    298     63      -  10251   2130 
+    0    299     63      -  10251   2130 
+
+=== GPU Telemetry during Hot PACK-16 Baseline Run (dmon, 1s interval) ===
+# gpu    pwr  gtemp  mtemp   mclk   pclk 
+# Idx      W      C      C    MHz    MHz 
+    0    269     56      -  10501   2790 
+    0    287     64      -  10251   2235 
+    0    298     65      -  10251   2250 
+    0    298     65      -  10251   2265 
+    0    298     65      -  10251   2280 
+    0    299     65      -  10251   2265 
+    0    299     65      -  10251   2280 
+    0    299     65      -  10251   2280 
+    0    299     65      -  10251   2280 
+    0    299     65      -  10251   2295 
+    0    299     65      -  10251   2265 
+    0    299     65      -  10251   2265 
+    0    299     65      -  10251   2265 
+    0    299     64      -  10251   2265 
+    0    299     64      -  10251   2265 
