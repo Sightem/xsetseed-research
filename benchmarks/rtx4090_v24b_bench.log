@@ -1,0 +1,55 @@
+=== Running Exhaustive V24 Self-Test Suite ===
+  [PASS] 9 carry-map rectangles exactly partition all 2^36 (s,t) pairs.
+  [PASS] All 9/9 carry-map rectangles (including all 5 boundary strips!) recovered planted 64-bit seeds!
+  [PASS] 4-ab warp-striped pooled + WC-8B mid_mask VS bucketer recovered ALL 4 slots (0..3)!
+  [PASS] Rank-deficient matrix (rank=56, filter_bits=10): GPU == CPU brute-force (1 seeds)!
+  [PASS] Inconsistent system (0 == 1) detected immediately!
+  [PASS] Zero-solution random instance cleanly returned 0 seeds!
+  [PASS] Multi-solution rank-20 test (filter_bits=0, 2.1M seeds): GPU == CPU brute-force (1 solutions)!
+=== ALL V24 SELF-TESTS PASSED 100%! ===
+
+=== V24 FULL-SCALE END-TO-END BENCHMARK (4 COMPLETE FULL-ab RUNS = 1125.9 TRILLION SEEDS!) ===
+  Kernel config: regs(M=1/M=4)=60/64, smem=48.0 KB, blk/SM=2 @ thr=512 (PTX4 + Packed-H32 + WC8B + WarpStriped)
+    [ab 0x952c Rect 0] blk=30.61B cls=448.0: bkt=1377ms(5.5%) sp= 23709ms(94.4%) ver=22ms | sp=578.5 tot=546.2 Gprb/s ovf=0
+    [ab 0x89f9 Rect 0] blk=30.61B cls= 59.0: bkt=1489ms(19.4%) sp=  6145ms(80.3%) ver=22ms | sp=293.9 tot=235.9 Gprb/s ovf=0
+    [ab 0x3e9a Rect 0] blk=30.61B cls=364.0: bkt=1409ms(6.4%) sp= 20659ms(93.5%) ver=23ms | sp=539.4 tot=504.5 Gprb/s ovf=0
+    [ab 0x0bb9 Rect 0] blk=30.61B cls=206.0: bkt=1467ms(10.0%) sp= 13125ms(89.8%) ver=23ms | sp=480.5 tot=431.5 Gprb/s ovf=0
+    [ab 0x952c Rect 2] blk=26.85B cls=592.0: bkt=1221ms(4.0%) sp= 29063ms(95.9%) ver=20ms | sp=546.9 tot=524.5 Gprb/s ovf=0
+    [ab 0x89f9 Rect 2] blk=26.85B cls=264.0: bkt=1259ms(7.9%) sp= 14634ms(92.0%) ver=20ms | sp=484.3 tot=445.4 Gprb/s ovf=0
+    [ab 0x3e9a Rect 2] blk=26.85B cls=472.0: bkt=1219ms(4.9%) sp= 23852ms(95.1%) ver=20ms | sp=531.3 tot=505.0 Gprb/s ovf=0
+    [ab 0x0bb9 Rect 2] blk=26.85B cls=472.0: bkt=1223ms(4.9%) sp= 23859ms(95.0%) ver=20ms | sp=531.1 tot=504.8 Gprb/s ovf=0
+    [pool 4-ab Rect 6] blk=23.99B cls=490.0: bkt=1140ms(4.6%) sp= 23874ms(95.4%) ver=18ms | sp=492.4 tot=469.6 Gprb/s ovf=0
+    [pool 4-ab Rect 8] blk=21.04B cls=308.2: bkt=1105ms(7.4%) sp= 13792ms(92.5%) ver=16ms | sp=470.2 tot=434.9 Gprb/s ovf=0
+
+>>> OVERALL V24 FULL-SCALE END-TO-END SUMMARY (match=1, ovf=0):
+    Total seeds searched : 1125.90 TRILLION in 206.18s (avg cls=362.1 vs global 381.2)
+    Time breakdown       : 6.3% bkt, 93.6% scat+prb (overlapped!), 0.1% ver
+    Scat+Probe throughput: 515.6 Gprobes/s (5539 GSPS norm)
+    End-to-end throughput: 482.8 Gprobes/s -> 5187 GSPS norm (raw=5461 GSPS)
+    vs Baseline (375.20 GSPS): 13.82x speedup -> OFFICIAL SCORE = 60.211!
+    16x RTX 4090 grid    : full 2^64 search in 2.57 days (vs 35.6 days baseline!)
+=== Immediate Hot-Equilibrium Weyl Baseline Check (at exact same thermal state!) ===
+  [Sustained Baseline] it= 0: 374.01 GSPS (459.3 ms for 171.8B seeds)
+  [Sustained Baseline] it= 4: 344.52 GSPS (498.7 ms for 171.8B seeds)
+  [Sustained Baseline] it= 8: 348.58 GSPS (492.9 ms for 171.8B seeds)
+  [Sustained Baseline] it=12: 348.56 GSPS (492.9 ms for 171.8B seeds)
+  [Sustained Baseline] it=16: 348.57 GSPS (492.9 ms for 171.8B seeds)
+  [Sustained Baseline] it=19: 348.56 GSPS (492.9 ms for 171.8B seeds)
+=== GPU Thermals & Clocks (V24b + Hot Baseline) ===
+# gpu    pwr  gtemp  mtemp     sm    mem    enc    dec    jpg    ofa   mclk   pclk  rxpci  txpci 
+# Idx      W      C      C      %      %      %      %      %      %    MHz    MHz   MB/s   MB/s 
+    0     20     22      -      0      0      0      0      0      0    405    210     15      9 
+    0    359     71      -    100      6      0      0      0      0  10251   2385      0      0 
+    0    359     75      -    100      5      0      0      0      0  10251   2280      0      0 
+    0    346     77      -    100      7      0      0      0      0  10251   2220      0      0 
+    0    350     77      -    100      5      0      0      0      0  10251   2235      0      0 
+    0    350     78      -    100     10      0      0      0      0  10251   2250      1      0 
+    0    328     77      -    100      4      0      0      0      0  10251   2235      0      0 
+    0    334     78      -    100      4      0      0      0      0  10251   2265      0      0 
+    0    339     77      -    100      7      0      0      0      0  10251   2265      2      0 
+    0    334     77      -    100      5      0      0      0      0  10251   2235      0      0 
+    0    335     77      -    100      6      0      0      0      0  10251   2235      0      0 
+    0    330     77      -    100      5      0      0      0      0  10251   2235      0      0 
+    0    334     77      -    100      4      0      0      0      0  10251   2250      0      0 
+    0    336     78      -    100      4      0      0      0      0  10251   2250      0      0 
+    0    339     77      -    100      6      0      0      0      0  10251   2205      0      0 
