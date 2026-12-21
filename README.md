@@ -88,7 +88,7 @@ Right branch:   X  ──L30──▶  A  ──×M1──▶  B  ──L27─�
 ```
 
 Here:
-- $L_r(z) = z \oplus (z \gg r)$ is an xor-right-shift (**linear over GF(2)** and invertible: $L_{30}^{-1}(a) = a \oplus (a \gg 30) \oplus (a \gg 60)$).
+- $`L_r(z) = z \oplus (z \gg r)`$ is an xor-right-shift (**linear over GF(2)** and invertible: $`L_{30}^{-1}(a) = a \oplus (a \gg 30) \oplus (a \gg 60)`$).
 - $\times M_1$ and $\times M_2$ are odd 64-bit multiplications (**invertible modulo $2^m$ for every $m \le 64$**, with inverses $I_1 = M_1^{-1}$ and $I_2 = M_2^{-1}$).
 - All bit indices below are **LSB-first** (bit 0 = LSB, bit 63 = MSB).
 
@@ -182,7 +182,7 @@ This gives a **completely self-contained algebraic partition** of all $2^{64}$ s
 \text{chunk\_id}(s) = (\text{band} \ll 21) \mid (\text{mid}_{13} \ll 8) \mid B_8,
 ```
 
-where $B_8 = b_{[23..30]}$, $\text{band} = F_{23}(c_{\text{lo}}) \bmod 2$, and $\text{mid}_{13}$ is bits `14..26` of the reflected $T$. A ~15 ms OpenMP CPU pass enumerates all $c_{\text{lo}}$ for a chunk directly into small jobs — **zero 20 GB VRAM bucketing**, and each GPU Left table is only **`2 MB`**!
+where $`B_8 = b_{[23..30]}`$, $`\text{band} = F_{23}(c_{\text{lo}}) \bmod 2`$, and $`\text{mid}_{13}`$ is bits `14..26` of the reflected $T$. A ~15 ms OpenMP CPU pass enumerates all $`c_{\text{lo}}`$ for a chunk directly into small jobs — **zero 20 GB VRAM bucketing**, and each GPU Left table is only **`2 MB`**!
 
 ---
 
