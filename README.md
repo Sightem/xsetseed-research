@@ -17,7 +17,7 @@ Benchmarked end-to-end on a single **RTX 4090 (24 GB)** running **4 complete `ab
 | End-to-end throughput (normalized to global mean `381.22` classes) | `348.56 GSPS` | **`5,187 GSPS`** (`5,461 GSPS` raw on 4-`ab` sample) | **14.88×** (`-3.895` bits) |
 | Full 4-`ab` run (`1,125.90T` seeds, `match=1`, `ovf=0`) | `3,230 s` (equiv.) | **`206.18 s`** (`6.3%` bucket, `93.6%` scatter+probe, `0.1%` verify) | **15.67×** raw |
 | Projected 16× RTX 4090 grid time for full $2^{64}$ | `38.3 days` | **`2.57 days`** | — |
-| **Projected Official Score** $\;64 + \log_2(T_{\text{ours}} / T_{\text{base}})$ | `64.000` | **`60.104`** (`60.211` conservative vs cooler `71 °C` `375.20 GSPS` baseline) | **`-3.90` points** |
+| **Projected Official Score** $64 + \log_2(T_{\text{ours}} / T_{\text{base}})$ | `64.000` | **`60.104`** (`60.211` conservative vs cooler `71 °C` `375.20 GSPS` baseline) | **`-3.90` points** |
 
 **Where the 14.88× comes from:**
 - **10.744× ($\approx 3.43$ bits) from pure mathematics/algorithms**: `L30`-inverse blocking + Right-side carry collapse (`4096` seeds $\to$ exact global mean `381.22` classes) + 18-bit bipartite Meet-in-the-Middle + the Left-Phase Collapse Theorem (`64 -> 22` phases).
@@ -34,14 +34,15 @@ Benchmarked end-to-end on a single **RTX 4090 (24 GB)** running **4 complete `ab
 
 ### Build
 ```bash
-make                  # auto-detects nvcc (preferred) or clang++, builds xsetseed_kernel.ptx & xsetseed_solve
-make ARCH=sm_89       # explicit architecture override
+make                  # auto-detects nvcc (preferred) or clang++
+make ARCH=sm_89       # explicit GPU architecture override
 ```
 
 ### Run the Built-in Exhaustive Self-Test Suite
 Verifies all 9 carry-map rectangles (including all 5 thin boundary strips), 4-`ab` pooled warp-compacted bucketing across all 4 slots, rank-deficient matrices (rank 56 and rank 20 multi-solution vs CPU brute force), zero-solution instances, and inconsistent (`0 == 1`) systems:
 ```bash
-make test VRAM_GB=18.0    # use 21.0 on a headless 24 GB RTX 4090, 18.0 on a desktop-attached 4090, 10.0 on 16 GB cards
+# Use 21.0 on a headless 24 GB 4090, 18.0 on desktop 4090, 10.0 on 16 GB GPUs
+make test VRAM_GB=18.0
 ```
 
 ### Solve an Instance File
@@ -50,9 +51,9 @@ The input file contains 129 64-bit unsigned integers (decimal or `0x`-prefixed h
 # Search the entire 2^64 space (all 65,536 ab work units) on one GPU:
 ./xsetseed_solve --file matrix.txt --vram-gb 21.0
 
-# Parallelize across 16 BOINC nodes (each node gets 4,096 disjoint ab units = 2^60 seeds):
-# Node k (k = 0..15):
-./xsetseed_solve --file matrix.txt --ab-start $((k*4096)) --ab-end $(((k+1)*4096)) --vram-gb 21.0
+# Parallelize across 16 BOINC nodes (4,096 disjoint ab units = 2^60 seeds each):
+./xsetseed_solve --file matrix.txt --ab-start $((k*4096)) --ab-end $(((k+1)*4096)) \
+                 --vram-gb 21.0
 ```
 **CLI flags:**
 - `--file <path>`: constraint file to solve.
@@ -91,7 +92,9 @@ The final step on both branches is $\text{lo} = d \oplus (d \gg 31)$ and $\text{
 
 In one line of startup code (`row ^= row << 31`), we push the entire $64 \times 128$ constraint matrix backward through `L31`. From this point on, our problem is strictly on $(d, D)$:
 
-$$\text{target} = M' \cdot (d, D) \pmod{2}.$$
+```math
+\text{target} = M' \cdot (d, D) \pmod{2}.
+```
 
 We also run full Gaussian elimination (RREF) once here: if the system contains a contradiction ($0 = 1$), we immediately report 0 solutions and exit.
 
@@ -105,36 +108,56 @@ Instead, ask: **which changes $\Delta(j)$ to $x$ leave the bottom 52 bits of $a 
 
 Because $L_{30}$ is linear and invertible, we can just apply $L_{30}^{-1}$ to a 12-bit value $j \in \{0, \dots, 4095\}$ placed in the top 12 bits (`bits 52..63`):
 
-$$\Delta(j) = L_{30}^{-1}(j \ll 52) = (j \ll 52) \oplus (j \ll 22) \oplus (j \gg 8).$$
+```math
+\Delta(j) = L_{30}^{-1}(j \ll 52) = (j \ll 52) \oplus (j \ll 22) \oplus (j \gg 8).
+```
 
 Verify it in one glance:
-$$\Delta(j) \oplus (\Delta(j) \gg 30) = \bigl[(j \ll 52) \oplus (j \ll 22) \oplus (j \gg 8)\bigr] \oplus \bigl[(j \ll 22) \oplus (j \gg 8)\bigr] = j \ll 52.$$
+
+```math
+\Delta(j) \oplus (\Delta(j) \gg 30) = \bigl[(j \ll 52) \oplus (j \ll 22) \oplus (j \gg 8)\bigr] \oplus \bigl[(j \ll 22) \oplus (j \gg 8)\bigr] = j \ll 52.
+```
+
 The middle and low copies cancel identically!
 
 So we partition the entire 64-bit input space $x \in [0, 2^{64})$ into $2^{52}$ disjoint **blocks** of $4{,}096$ seeds each:
 
-$$x(j) = x_0 \oplus \Delta(j), \qquad j \in \{0, \dots, 4095\},$$
+```math
+x(j) = x_0 \oplus \Delta(j), \qquad j \in \{0, \dots, 4095\},
+```
 
-where $x_0$ has its top 12 bits equal to $0$ (so each 64-bit $x$ appears in **exactly one** pair $(x_0, j)$).
+where $x_0$ has its top 12 bits equal to $0$ (so each 64-bit $x$ appears in **exactly one** pair $`(x_0, j)`$).
 
 Now watch what happens as $j$ runs across all 4,096 seeds in a single block on the **Left branch**:
 
 1. **$a(j) = a_0 \oplus (j \ll 52)$**: Only the top 12 bits of $a$ change! The bottom 52 bits are frozen.
-2. **$b(j) = a(j) \cdot M_1 \pmod{2^{64}}$**: Multiplying by $M_1$ can only carry *upward*. Since bits $0..51$ of $a(j)$ never change, **all 52 bottom bits of $b(j)$ are 100% constant across all 4,096 seeds!** Only the top 12 bits change:
-   $$h(j) = \bigl(\text{high} + j \cdot M_1\bigr) \bmod 4096,$$
-   where $\text{high} = b_0 \gg 52$. Since $M_1$ is odd, as $j$ sweeps $0..4095$, $h(j)$ visits every 12-bit value **once**.
+2. **$b(j) = a(j) \cdot M_1 \pmod{2^{64}}$**: Multiplying by $M_1$ can only carry *upward*. Since bits `0..51` of $a(j)$ never change, **all 52 bottom bits of $b(j)$ are 100% constant across all 4,096 seeds!** Only the top 12 bits change:
+
+   ```math
+   h(j) = (\text{high} + j \cdot M_1) \bmod 4096,
+   ```
+
+   where $\text{high} = b_0 \gg 52$. Since $M_1$ is odd, as $j$ sweeps `0..4095`, $h(j)$ visits every 12-bit value **once**.
 3. **$c(j) = b(j) \oplus (b(j) \gg 27)$**: Shifting $b$ right by 27 drops the moving top 12 bits (`52..63`) onto bits `25..36`:
    - Bits `0..24` (25 bits): **100% constant!**
    - Bits `25..36` (12 bits): $l(j) = \text{mid} \oplus h(j)$, where $\text{mid} = (b_0 \gg 25) \bmod 4096$. (Also visits every 12-bit value **once**!)
    - Bits `37..51` (15 bits): **100% constant!**
    - Bits `52..63` (12 bits): $h(j)$.
-   
+
    Notice how easy it is to recover $j$ back from $l$:
-   $$j = \bigl((\text{mid} \oplus l) - \text{high}\bigr) \cdot M_1^{-1} \bmod 4096.$$
+
+   ```math
+   j = \bigl((\text{mid} \oplus l) - \text{high}\bigr) \cdot M_1^{-1} \bmod 4096.
+   ```
+
 4. **$d(j) = c(j) \cdot M_2 \pmod{2^{64}}$**: Write $c(j) = c_{\text{const}} + (l \ll 25) + (h \ll 52)$ (an exact sum because those bit slices don't overlap) and multiply by $M_2$:
    - **Bits `0..24` of $d(j)$**: **100% constant** across all 4,096 seeds!
    - **Bits `25..55` of $d(j)$ (31 bits!)**: Since $h \ll 52$ enters at bit $52 = 25 + 27$, only the bottom 4 bits $h \bmod 16$ affect bits `25..55` of $d(j)$. Factoring out the odd constant $M_2$:
-     $$d_{[25..55]}(j) = \Bigl(\bigl(u_0 + l + ((h \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31},$$
+
+     ```math
+     d_{[25..55]}(j) = \Bigl(\bigl(u_0 + l + ((h \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31},
+     ```
+
      where $u_0 \in [0, 2^{31})$ is a single 31-bit number depending only on the block $x_0$!
 
 **Takeaway from Step 2:** Across all 4,096 seeds in a block, the Left branch controls **56 exact bits** ($d_{[0..55]}$) using one simple 31-bit recurrence driven by $l \in [0, 4095]$.
@@ -175,13 +198,24 @@ Now trace what happens when we add $\beta = \texttt{kGolden}$ to compute the Rig
    Even better: look at bits `22..33` of $A(j) = X(j) \oplus (X(j) \gg 30)$. They XOR bits `22..33` of $X(j)$ against bits `52..63` of $X(j)$. **Both positions were XORed with the exact same 12-bit $j$!** Whenever the additions by $\beta$ at bit 22 and bit 52 don't produce differing carries, **$j \oplus j = 0$ cancels out completely!**
 
    As a result, across all 4,096 values of $j$, the Right-branch tuple $(\text{carry} \in \{0..3\},\; c_{52} \in \{0,1\},\; A_{\text{islands}})$ doesn't take 4,096 distinct values — it collapses to an exact global average of **only `381.22` distinct classes**!
-   $$\frac{4096}{381.22} = \mathbf{10.744\times\text{ fewer Right-branch evaluations!}}$$
+
+   ```math
+   \frac{4096}{381.22} = \mathbf{10.744\times}\text{ fewer Right-branch evaluations!}
+   ```
 
 3. **Each Right class evaluates `B = A * M1` with one single 64-bit add!**
    Since the firewall bits `4..21` and `34..51` of $A(j)$ don't overlap the 16 island bits:
-   $$A(j) = \text{gap}(s, t, \text{carry}) + z(\text{class}) + (\text{unknown top 12 bits} \ll 52),$$
+
+   ```math
+   A(j) = \text{gap}(s, t, \text{carry}) + z(\text{class}) + (\text{unknown top 12 bits} \ll 52),
+   ```
+
    so multiplying by $M_1$:
-   $$B(j) = \underbrace{\text{gap}(s, t, \text{carry}) \cdot M_1}_{\text{computed once per carry }(\le 4)} + \underbrace{z(\text{class}) \cdot M_1}_{\text{precomputed in GPU constant memory!}} + (\text{unknown} \ll 52).$$
+
+   ```math
+   B(j) = \underbrace{\text{gap}(s, t, \text{carry}) \cdot M_1}_{\text{computed once per carry }(\le 4)} + \underbrace{z(\text{class}) \cdot M_1}_{\text{precomputed in GPU constant memory!}} + (\text{unknown} \ll 52).
+   ```
+
    Then $C = B \oplus (B \gg 27)$ and $D = C \cdot M_2$ give us **25 exact bottom bits** $D_{[0..24]}$ for each class — plus **1 bonus linear bit $D_{25}$**! Why? Because bit 52 of $B$ (the only top bit shifted down to bit 25 of $C$) is just a constant plus $c_{52} \oplus (\text{LSB of } j)$, and the LSB of $j$ is linear in the Left variable $v$ (`(u0 ^ mid ^ high ^ v) & 1`). Moving that 1-bit parity term cleanly onto the Left/Right tags gives us **26 known bits on the Right ($D_{[0..25]}$)**!
 
 ---
@@ -194,12 +228,18 @@ Count how many output bits we know on each side of a block:
 - Total unknown bits = $8 + 38 = 46$.
 
 We have **64 linear equations** on $(d, D)$. Performing Gaussian elimination once on the CPU to zero out those 46 unknown columns leaves:
-$$64 - 46 = \mathbf{18\text{ exact linear equations}}$$
+
+```math
+64 - 46 = \mathbf{18}\text{ exact linear equations}
+```
+
 touching **ONLY** the known bits $(d_{[0..55]}, D_{[0..25]})$!
 
 Every linear equation splits cleanly into a Left XOR term and a Right XOR term. Packing all 18 equations into an 18-bit integer gives our **exact Meet-in-the-Middle filter**:
 
-$$\text{Tag}_{\text{left}}(l) \;=\; \text{Tag}_{\text{right}}(\text{class}) \oplus \text{Tag}_{\text{base}}(x_0) \qquad (\text{18-bit equality}).$$
+```math
+\text{Tag}_{\text{left}}(l) \;=\; \text{Tag}_{\text{right}}(\text{class}) \oplus \text{Tag}_{\text{base}}(x_0) \qquad (\text{18-bit equality}).
+```
 
 Instead of checking all 4,096 seeds $j$ individually:
 1. Build an **18-bit bitset** ($2^{18}\text{ bits} = \mathbf{32\text{ KB}}$, fits cleanly in GPU shared memory!) marking every $\text{Tag}_{\text{left}}(l)$ for $l \in [0, 4095]$.
@@ -215,19 +255,30 @@ There is one last hurdle: if we had to build a 4,096-entry Left bitset+hash tabl
 **How do we amortize one Left table across ~900 different blocks $x_0$?**
 
 Look again at the Left formula from Step 2:
-$$d_{[25..55]}(l) = \Bigl(\bigl(u_0 + l + ((h(l) \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31}, \qquad h(l) = \text{mid} \oplus l.$$
+
+```math
+d_{[25..55]}(l) = \Bigl(\bigl(u_0 + l + ((h(l) \bmod 16) \ll 27)\bigr) \cdot M_2\Bigr) \bmod 2^{31}, \qquad h(l) = \text{mid} \oplus l.
+```
 
 1. **Band sharing ($S_{\text{lo}}$)**: If ~900 blocks all have $u_0$ falling in the same narrow band $[v_{\text{base}},\, v_{\text{base}} + 511]$, then all of their windows $[u_0,\, u_0 + 4095]$ fit inside ONE shared table of length $4096 + 512 = 4608$ entries ($v = v_{\text{base}} + i$).
 2. **The catch**: Even inside the same $v$-band, $h(l) \bmod 16 = ((v - u_0) \oplus \text{mid}) \bmod 16$ depends on $(u_0 \bmod 16,\, \text{mid} \bmod 16)$ — naively **256** (or 64) incompatible patterns! Splitting 900 blocks 64 ways would leave only ~14 blocks per table.
 3. **The Left-Phase Collapse Theorem (`256 -> 22` exact phases!)**:
-   Define the block constant
-   $$\text{base}_h = \bigl((-u_0) \oplus \text{mid}\bigr) \bmod 16, \qquad u_{\text{adj}} = \bigl(u_0 + (\text{base}_h \ll 27)\bigr) \bmod 2^{31}.$$
-   Now add and subtract $\text{base}_h \ll 27$ inside $d_{[25..55]}$:
-   $$u_0 + l + \bigl((h \bmod 16) \ll 27\bigr) \;\equiv\; \underbrace{\bigl(u_0 + (\text{base}_h \ll 27)\bigr)}_{u_{\text{adj}}} + l + \Bigl(\underbrace{\bigl((h - \text{base}_h) \bmod 16\bigr)}_{h_{\text{lo}}(v)} \ll 27\Bigr) \pmod{2^{31}}.$$
-   Because shifting left by 27 modulo $2^{31}$ keeps only the bottom 4 bits, wrapping $(h - \text{base}_h) \bmod 16$ is **100% exact modulo $2^{31}$**! And because $\text{base}_h \ll 27 \equiv 0 \pmod{16}$, setting $v = u_{\text{adj}} + l$ leaves $v \bmod 16 \equiv u_0 + l \pmod{16}$ completely untouched.
+   Define the block constants:
 
-   Now check how many distinct sequences $v \mapsto h_{\text{lo}}(v) = ((((v - u_0) \bmod 16) \oplus (\text{mid} \bmod 16)) - \text{base}_h) \bmod 16$ exist across all $256$ pairs $(u_0 \bmod 16,\, \text{mid} \bmod 16)$:
-   - Flipping bit 3 of $\text{mid}$ adds/subtracts $8 \pmod{16}$ uniformly, which $\text{base}_h$ cancels completely (cuts $16 \to 8$ values of $\text{mid}$).
+   ```math
+   \text{base}_h = \bigl((-u_0) \oplus \text{mid}\bigr) \bmod 16, \qquad u_{\text{adj}} = \bigl(u_0 + (\text{base}_h \ll 27)\bigr) \bmod 2^{31}.
+   ```
+
+   Now add and subtract $`\text{base}_h \ll 27`$ inside $`d_{[25..55]}`$:
+
+   ```math
+   u_0 + l + \bigl((h \bmod 16) \ll 27\bigr) \;\equiv\; \underbrace{\bigl(u_0 + (\text{base}_h \ll 27)\bigr)}_{u_{\text{adj}}} + l + \Bigl(\underbrace{\bigl((h - \text{base}_h) \bmod 16\bigr)}_{h_{\text{lo}}(v)} \ll 27\Bigr) \pmod{2^{31}}.
+   ```
+
+   Because shifting left by 27 modulo $2^{31}$ keeps only the bottom 4 bits, wrapping $`(h - \text{base}_h) \bmod 16`$ is **100% exact modulo $2^{31}$**! And because $`\text{base}_h \ll 27 \equiv 0 \pmod{16}`$, setting $`v = u_{\text{adj}} + l`$ leaves $`v \bmod 16 \equiv u_0 + l \pmod{16}`$ completely untouched.
+
+   Now check how many distinct sequences $`v \mapsto h_{\text{lo}}(v) = ((((v - u_0) \bmod 16) \oplus (\text{mid} \bmod 16)) - \text{base}_h) \bmod 16`$ exist across all $256$ pairs $`(u_0 \bmod 16,\, \text{mid} \bmod 16)`$:
+   - Flipping bit 3 of $\text{mid}$ adds/subtracts $8 \pmod{16}$ uniformly, which $`\text{base}_h`$ cancels completely (cuts $16 \to 8$ values of $\text{mid}$).
    - When $\text{mid} \bmod 8 \in \{0, 7\}$, $u_0$ cancels completely too — **all 32 pairs collapse into just 2 heavy phases** carrying **25% of all blocks!**
    - When $\text{mid} \bmod 8 \in \{1, 6\}$, only the parity $u_0 \bmod 2$ matters — **4 medium phases** carrying **25% of all blocks!**
    - When $\text{mid} \bmod 8 \in \{2, 3, 4, 5\}$, only $u_0 \bmod 4$ matters — **16 light phases** carrying **50% of all blocks!**
@@ -236,7 +287,7 @@ $$d_{[25..55]}(l) = \Bigl(\bigl(u_0 + l + ((h(l) \bmod 16) \ll 27)\bigr) \cdot M
 
    And because a Left table depends **only** on `(pid, v_base)` and **NOT** on `(a_fix, b_fix)`, on the two smaller interior rectangles (`Rect 6` at `6.00B` blocks and `Rect 8` at `5.26B` blocks), we **pool 4 `ab` work units together** into the same Left build so they stay right in the ~700–900 blocks/table sweet spot too!
 
-*(Note: We also exhaustively scanned all nearby $(P, N)$ subspaces of this `L30`-carry-collapse family — including $P \in [49..53]$, $N \in [7..13]$, and zero-wrap-around subspaces — and proved $(P = 52, N = 12)$ with $10.744\times$ collapse and 22 phases is the unique global optimum.)*
+> **Note:** We also exhaustively scanned all nearby $(P, N)$ subspaces of this `L30`-carry-collapse family — including $P \in [49..53]$, $N \in [7..13]$, and zero-wrap-around subspaces — and proved $(P = 52, N = 12)$ with $10.744\times$ collapse and 22 phases is the unique global optimum.
 
 ---
 
@@ -246,16 +297,16 @@ The entire solver runs as a **4-stage GPU pipeline** using CUDA Driver API strea
 
 ```
 Stage 1 (Warp-Compacted 8B-CS Bucketer)
-   │  3-inst a_lo prefilter skips 75-87.5% of u0 math; writes 8B coarse bins in 21 GB VRAM
+   │  3-inst a_lo prefilter skips 75-87.5% of u0; writes 8B coarse bins (21 GB)
    ▼
-Stage 2 (L2-Resident SMEM Fine Scatter — Stream 0) ══╗  Double-buffered async overlap!
+Stage 2 (L2-Resident SMEM Fine Scatter — Stream 0) ══╗  Double-buffered overlap
    │  1 CTA = 1 coarse bin -> 128 x M fine lists     ║
    ▼                                                 ║
 Stage 3 (Interleaved 4-Probe PTX4 + Packed-H32 — Stream 1) ◀═╝
-   │  48 KB SMEM (32 KB bitset + 12 KB rlut + 4 KB warp queues), 2 blk/SM @ 512 thr, 0 spills
+   │  48 KB SMEM (32K bitset + 12K rlut + 4K wq), 2 blk/SM @ 512 thr, 0 spills
    ▼
 Stage 4 (Sharded Exact Verification + Lossless Overflow Fallback)
-      Full forward xSetSeed + 64-row check on ~0.1% runtime; direct fallback if any bin overflows
+      Full xSetSeed + 64-row check (~0.1% time); direct fallback on overflow
 ```
 
 Key micro-architectural optimizations targeting Ada Lovelace (`sm_89` / RTX 4090):
@@ -281,13 +332,13 @@ Key micro-architectural optimizations targeting Ada Lovelace (`sm_89` / RTX 4090
 
 ```
 .
-├── xsetseed_kernel.cu              # V24b CUDA + inline PTX kernels (0 warnings, 0 spills on nvcc & clang++)
-├── xsetseed_solver.cpp             # Host solver, RREF filter builder, 9-rect partition, CLI, self-tests & benchmark
-├── cuda_driver.hpp                 # Minimal zero-dependency CUDA Driver API wrapper (dlopen libcuda.so.1)
-├── Makefile                        # One-command build / test / bench (nvcc preferred, clang++ fallback)
+├── xsetseed_kernel.cu              # V24b CUDA + inline PTX kernels (0 spills)
+├── xsetseed_solver.cpp             # Host solver, RREF filter, CLI & tests
+├── cuda_driver.hpp                 # Zero-dependency CUDA Driver API wrapper
+├── Makefile                        # Build / test / bench (nvcc or clang++)
 ├── LICENSE                         # MIT License
-├── README.md                       # This document
+├── README.md                       # Algorithm walkthrough & usage guide
 └── benchmarks/
-    ├── rtx4090_v24b_bench.log      # Final RTX 4090 1.126Q-seed run + hot-matched baseline + dmon telemetry
-    └── rtx4090_v24_bench.log       # Pre-LPT comparison log on the same RTX 4090
+    ├── rtx4090_v24b_bench.log      # Final RTX 4090 1.126Q-seed + baseline log
+    └── rtx4090_v24_bench.log       # Pre-LPT comparison log on RTX 4090
 ```
